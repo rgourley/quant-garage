@@ -192,13 +192,15 @@ def trading_days(start, end):
 
 
 def _build_factor_universe(target_size):
-    """Pull top-N by current market cap. Returns (rows, candidates_count, truncated).
+    """Pull top-N by current market cap. Returns (rows, candidates_count, truncated, n_failed).
 
     rows is list of {ticker, name, market_cap, shares_outstanding}.
     candidates_count is the raw pre-filter universe-pull size.
     truncated is True when the candidate pull hit the hard_cap; downstream
     surfaces a tier_caveat naming the cap so consumers know IC numbers
     were computed on an alphabetical slice rather than the full universe.
+    n_failed counts candidates whose market cap lookup errored, so they could
+    not be ranked. A universe with failures is not cached.
 
     Renamed from `build_universe` (N6) to avoid shadowing
     `quant_garage.build_universe`, which builds a point-in-time
@@ -206,13 +208,14 @@ def _build_factor_universe(target_size):
     enriched, market-cap-ranked variant, so we keep a script-local
     helper rather than swapping in the lib version."""
     print(f"Building universe (top {target_size} by market cap)...", file=sys.stderr)
-    cache_path = os.path.join(CACHE_DIR, f"universe_v2_top_{target_size}.json")
+    # v3 cache file: v2 ranked only the first 1500 tickers alphabetically.
+    cache_path = os.path.join(CACHE_DIR, f"universe_v3_top_{target_size}.json")
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             # Cached path: truncation flag is not persisted (the cache predates
             # this signal). Treat as not-truncated; a fresh run is the way to
             # re-detect a cap hit.
-            return json.load(f), None, False
+            return json.load(f), None, False, 0
     # Paginate /v3/reference/tickers and enrich with ticker details for market_cap
     # The reference endpoint doesn't expose market_cap directly; we pull a wide
     # candidate set and fetch details to rank.
@@ -228,35 +231,47 @@ def _build_factor_universe(target_size):
     major = {"XNAS", "XNYS", "ARCX", "BATS"}
     candidates = [r for r in candidates if r.get("primary_exchange") in major]
     print(f"  Candidate set after exchange filter: {len(candidates)}", file=sys.stderr)
-    # Use snapshot to get day.dv (dollar volume) as a market-cap proxy quickly
-    # plus details endpoint only for the top survivors
-    # Simpler path: enrich each with ticker details (market_cap), parallelized.
-    # That is N calls; for N=1500 on Stocks Business this is sub-minute.
+    # Enrich every candidate with ticker details (market_cap), parallelized.
+    # Candidates arrive alphabetically, so ranking a prefix would drop most
+    # large caps. This is one call per candidate (~5000), cached afterwards.
 
     def get_detail(tk):
+        """Return (tk, market_cap, name, shares), or None when there is no market cap."""
         try:
-            d = fetch_rest(f"/v3/reference/tickers/{tk}")
-            r = d.get("results") or {}
-            mc = r.get("market_cap")
-            name = r.get("name")
-            shares = r.get("weighted_shares_outstanding")
-            return (tk, mc, name, shares) if mc else None
-        except Exception:
-            return None
+            d, _ = client.get(f"/v3/reference/tickers/{tk}")
+        except FetchError as e:
+            if e.status_code == 404:
+                return None
+            raise
+        r = d.get("results") or {}
+        mc = r.get("market_cap")
+        return (tk, mc, r.get("name"), r.get("weighted_shares_outstanding")) if mc else None
 
     rows = []
+    n_failed = 0
     with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = [pool.submit(get_detail, r["ticker"]) for r in candidates[:1500]]
-        for f in as_completed(futures):
-            r = f.result()
+        futures = [pool.submit(get_detail, r["ticker"]) for r in candidates]
+        for done, f in enumerate(as_completed(futures), 1):
+            try:
+                r = f.result()
+            except Exception:
+                n_failed += 1
+                r = None
             if r:
                 rows.append(r)
+            if done % 1000 == 0:
+                print(f"  {done}/{len(candidates)} market caps fetched", file=sys.stderr)
+    print(f"  Ranked {len(rows)} names by market cap", file=sys.stderr)
     rows.sort(key=lambda x: x[1], reverse=True)
     top = [{"ticker": tk, "market_cap": mc, "name": name, "shares_outstanding": shares}
            for tk, mc, name, shares in rows[:target_size]]
-    with open(cache_path, "w") as f:
-        json.dump(top, f)
-    return top, candidates_pulled, truncated
+    if n_failed:
+        print(f"  WARN: {n_failed} market cap lookups failed; those names are unranked. "
+              "Not caching this universe.", file=sys.stderr)
+    else:
+        with open(cache_path, "w") as f:
+            json.dump(top, f)
+    return top, candidates_pulled, truncated, n_failed
 
 
 # ----- Daily price panel -----
@@ -436,16 +451,22 @@ def fetch_fundamentals(universe):
         revenue: float or None  (via _REVENUE_FIELDS fallback chain)
         revenue_source: str or None
 
-    Cache is keyed by ticker; bump the filename when the schema changes
+    Cache is keyed by ticker, and only names without cached filings are
+    fetched, so it can be shared across universes. Bump the filename when the schema changes
     so a stale single-annual cache from a prior run isn't reused.
     """
     print(f"Pulling point-in-time fundamentals for {len(universe)} names...", file=sys.stderr)
     # v4 cache file: v3 has no public_date and unaligned share units. Don't
     # reuse it.
     cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v4.json")
+    cached = {}
     if os.path.exists(cache_path):
         with open(cache_path) as f:
-            return json.load(f)
+            cached = json.load(f)
+    out = {t["ticker"]: cached.get(t["ticker"]) or [] for t in universe}
+    missing = [t for t in universe if not out[t["ticker"]]]
+    if not missing:
+        return out
 
     def get_one(tk, listed_shares):
         try:
@@ -485,24 +506,24 @@ def fetch_fundamentals(universe):
         except Exception:
             return tk, []
 
-    out = {}
     with ThreadPoolExecutor(max_workers=20) as pool:
         futures = {pool.submit(get_one, t["ticker"], t.get("shares_outstanding")): t["ticker"]
-                   for t in universe}
+                   for t in missing}
         done = 0
         for f in as_completed(futures):
             tk, filings = f.result()
             out[tk] = filings
             done += 1
             if done % 50 == 0:
-                print(f"  {done}/{len(universe)} fundamentals fetched", file=sys.stderr)
+                print(f"  {done}/{len(missing)} fundamentals fetched", file=sys.stderr)
     if not any(out.values()):
         # Usually a plan without Financials & Ratios. Don't cache the gap.
         print("  WARN: no fundamentals returned for any name; value and quality "
               "factors will be empty", file=sys.stderr)
         return out
+    cached.update(out)
     with open(cache_path, "w") as f:
-        json.dump(out, f)
+        json.dump(cached, f)
     return out
 
 
@@ -550,8 +571,12 @@ def compute_factor_panel(prices, fundamentals, universe):
     # Size factor needs market_cap metadata from the universe row.
     mcap_lookup = {u["ticker"]: u.get("market_cap") for u in universe}
 
-    # Monthly rebalance dates: last trading day of each month in the price index
-    monthly_idx = prices.resample("ME").last().dropna(how="all").index
+    # Monthly rebalance dates: last trading day of each month in the price index.
+    # Not resample("ME"), which labels with calendar month ends; those miss the
+    # price index whenever a month ends on a weekend or holiday. The current
+    # month uses its latest day: no forward return yet, so it never enters IC.
+    days = prices.dropna(how="all").index
+    monthly_idx = pd.DatetimeIndex(days.to_series().groupby(days.to_period("M")).max())
     print(f"Computing factors over {len(monthly_idx)} monthly rebalance dates...", file=sys.stderr)
 
     # Daily log returns
@@ -837,7 +862,9 @@ def compute_ics(factor_df, prices, horizons=(1, 3, 6, 12)):
                     "ic": None,
                 })
                 continue
-            rho, _ = spearmanr(score[mask], ret[mask])
+            # spearmanr pairs by position, and column order differs between panels.
+            names_t = mask.index[mask]
+            rho, _ = spearmanr(score[names_t], ret[names_t])
             if math.isnan(rho):
                 pair_counts.append({
                     "date": pd.Timestamp(t).strftime("%Y-%m-%d"),
@@ -942,7 +969,8 @@ def compute_signal_correlation(factor_dfs):
                 mask = si.notna() & sj.notna()
                 if mask.sum() < 30:
                     continue
-                rho, _ = spearmanr(si[mask], sj[mask])
+                names_t = mask.index[mask]
+                rho, _ = spearmanr(si[names_t], sj[names_t])
                 if not math.isnan(rho):
                     corrs.append(rho)
             if corrs:
@@ -1272,7 +1300,8 @@ def run(
                 )
 
     # Universe
-    universe, universe_candidates_pulled, universe_truncated = _build_factor_universe(args.universe_size)
+    (universe, universe_candidates_pulled, universe_truncated,
+     universe_lookup_failures) = _build_factor_universe(args.universe_size)
     print(f"Universe: {len(universe)} names", file=sys.stderr)
 
     # Price panel
@@ -1474,6 +1503,12 @@ def run(
             "reflect only the captured slice (/v3/reference/tickers returns rows "
             "alphabetically by symbol, so the cap maps to a ticker-letter boundary). "
             "Re-run with a higher hard_cap or investigate the truncation."
+        )
+    if universe_lookup_failures:
+        base_caveats.append(
+            f"Market cap lookup failed for {universe_lookup_failures} candidates, so "
+            "they could not be ranked and large names may be missing from the "
+            "universe. Re-run to retry them."
         )
 
     payload = {
