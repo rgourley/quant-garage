@@ -105,11 +105,9 @@ to the literature. The skill defaults to monthly.
   accounts for this (high std deflates the t-stat) but the rendered
   table should note when a single month accounts for more than 30%
   of the cumulative IC. Schema field: `single_month_dominance`.
-- **NaN forward returns.** Names that delisted during the forward
-  window get null forward returns. Drop them from the IC computation
-  for that month. For a survivorship-clean backtest you'd impute
-  the delist return (often -100% for fraud delists, 0% for going-
-  private buyouts). v1 just drops; documented as a limitation.
+- **Delisting inside the forward window.** The name is held at its last
+  close. That is about right for a buyout, but understates the loss
+  when the stock kept falling off-exchange.
 - **High autocorrelation in monthly ICs.** If IC_t is highly correlated
   with IC_t-1, the t-stat overstates significance because the
   observations aren't iid. Newey-West-adjusted t-stats are the

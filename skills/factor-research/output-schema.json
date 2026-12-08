@@ -43,11 +43,19 @@
       "properties": {
         "label": {
           "type": "string",
-          "description": "Human-readable description, e.g. 'top 500 by current market cap, US common stock'"
+          "description": "Human-readable description, e.g. 'top 500 by market cap each month, US common stock'"
         },
         "size": {
           "type": "integer",
-          "description": "Number of names in the universe (post continuous-trading filter)"
+          "description": "Number of names in the universe each month"
+        },
+        "distinct_names": {
+          "type": "integer",
+          "description": "Number of different names that were members in any month"
+        },
+        "delisted_names": {
+          "type": "integer",
+          "description": "How many of distinct_names were no longer listed at the end of the window"
         },
         "survivorship_mode": {
           "type": "string",
@@ -60,12 +68,8 @@
         },
         "symbol_changes": {
           "type": "object",
-          "description": "How symbol changes in the window were handled. joined = ticker to former symbols whose prices were used. trimmed = tickers with another security's prices removed. unchecked = tickers whose symbol history lookup failed.",
-          "properties": {
-            "joined": { "type": "object" },
-            "trimmed": { "type": "array", "items": { "type": "string" } },
-            "unchecked": { "type": "array", "items": { "type": "string" } }
-          }
+          "description": "Latest symbol to the former symbols whose prices were used",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
         }
       }
     },

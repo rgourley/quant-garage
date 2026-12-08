@@ -9,7 +9,8 @@ Multi-factor IC + decile-spread study on a US equity universe.
 Real runtime for universe-wide work:
   - Flat-files cold: 8-15 minutes for 5y top-500
   - REST grouped cold: 10-20 minutes
-  - Warm (parquet cache hit): under 2 minutes either way
+  - Month-end market caps, first run only: 10-20 minutes more for 3y top-500
+  - Warm (cache hit): about 2 minutes either way
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ import os
 import sys
 import json
 import math
-import time
 from io import BytesIO
 from datetime import datetime, date, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -191,230 +191,333 @@ def trading_days(start, end):
 # ----- Universe construction -----
 
 
-def _build_factor_universe(target_size):
-    """Pull top-N by current market cap. Returns (rows, candidates_count, truncated, n_failed).
-
-    rows is list of {ticker, name, market_cap, shares_outstanding}.
-    candidates_count is the raw pre-filter universe-pull size.
-    truncated is True when the candidate pull hit the hard_cap; downstream
-    surfaces a tier_caveat naming the cap so consumers know IC numbers
-    were computed on an alphabetical slice rather than the full universe.
-    n_failed counts candidates whose market cap lookup errored, so they could
-    not be ranked. A universe with failures is not cached.
-
-    Renamed from `build_universe` (N6) to avoid shadowing
-    `quant_garage.build_universe`, which builds a point-in-time
-    universe from grouped aggs. The factor-research script needs the
-    enriched, market-cap-ranked variant, so we keep a script-local
-    helper rather than swapping in the lib version."""
-    print(f"Building universe (top {target_size} by market cap)...", file=sys.stderr)
-    # v3 cache file: v2 ranked only the first 1500 tickers alphabetically.
-    cache_path = os.path.join(CACHE_DIR, f"universe_v3_top_{target_size}.json")
-    if os.path.exists(cache_path):
-        with open(cache_path) as f:
-            # Cached path: truncation flag is not persisted (the cache predates
-            # this signal). Treat as not-truncated; a fresh run is the way to
-            # re-detect a cap hit.
-            return json.load(f), None, False, 0
-    # Paginate /v3/reference/tickers and enrich with ticker details for market_cap
-    # The reference endpoint doesn't expose market_cap directly; we pull a wide
-    # candidate set and fetch details to rank.
-    path = "/v3/reference/tickers?market=stocks&active=true&type=CS&limit=1000"
-    candidates, truncated = fetch_all_rest(path, hard_cap=15000)
-    candidates_pulled = len(candidates)
-    print(
-        f"  Universe candidates pulled: {candidates_pulled}"
-        f"{' (TRUNCATED at hard cap)' if truncated else ''}",
-        file=sys.stderr,
-    )
-    # Restrict to major exchanges and reasonable tickers
-    major = {"XNAS", "XNYS", "ARCX", "BATS"}
-    candidates = [r for r in candidates if r.get("primary_exchange") in major]
-    print(f"  Candidate set after exchange filter: {len(candidates)}", file=sys.stderr)
-    # Enrich every candidate with ticker details (market_cap), parallelized.
-    # Candidates arrive alphabetically, so ranking a prefix would drop most
-    # large caps. This is one call per candidate (~5000), cached afterwards.
-
-    def get_detail(tk):
-        """Return (tk, market_cap, name, shares), or None when there is no market cap."""
-        try:
-            d, _ = client.get(f"/v3/reference/tickers/{tk}")
-        except FetchError as e:
-            if e.status_code == 404:
-                return None
-            raise
-        r = d.get("results") or {}
-        mc = r.get("market_cap")
-        return (tk, mc, r.get("name"), r.get("weighted_shares_outstanding")) if mc else None
-
-    rows = []
-    n_failed = 0
-    with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = [pool.submit(get_detail, r["ticker"]) for r in candidates]
-        for done, f in enumerate(as_completed(futures), 1):
-            try:
-                r = f.result()
-            except Exception:
-                n_failed += 1
-                r = None
-            if r:
-                rows.append(r)
-            if done % 1000 == 0:
-                print(f"  {done}/{len(candidates)} market caps fetched", file=sys.stderr)
-    print(f"  Ranked {len(rows)} names by market cap", file=sys.stderr)
-    rows.sort(key=lambda x: x[1], reverse=True)
-    top = [{"ticker": tk, "market_cap": mc, "name": name, "shares_outstanding": shares}
-           for tk, mc, name, shares in rows[:target_size]]
-    if n_failed:
-        print(f"  WARN: {n_failed} market cap lookups failed; those names are unranked. "
-              "Not caching this universe.", file=sys.stderr)
-    else:
-        with open(cache_path, "w") as f:
-            json.dump(top, f)
-    return top, candidates_pulled, truncated, n_failed
+# ----- Point-in-time universe and prices -----
 
 
-# ----- Daily price panel -----
+# None is here because companies that moved to NYSE Texas, such as ET, come
+# back without an exchange.
+_MAJOR_EXCHANGES = {"XNAS", "XNYS", "ARCX", "BATS", None}
+
+# A renamed or reorganized company's price carries on within this range from
+# one close to the next. Outside it, assume a different security, or a split
+# that adjusted only the new symbol's bars.
+_CONTINUITY = (0.7, 1.43)
+
+# Once a name's market cap is known, it is looked up again only when its
+# estimated cap (last known cap x price change) is at least this share of the
+# previous month's cutoff. That saves most of ~5000 lookups per month.
+_CAP_RECHECK_SHARE = 0.3
+
+# A symbol silent for longer than this may belong to someone else when it
+# trades again.
+_REUSE_GAP_SESSIONS = 5
 
 
-def fetch_symbol_events(tickers):
-    """Return dict[ticker] -> [(date, symbol), ...], newest first.
+def _cached_json(name, fetch):
+    """Return the cached JSON `name`, or call `fetch` and cache the result."""
+    path = os.path.join(CACHE_DIR, name)
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    value = fetch()
+    with open(path, "w") as f:
+        json.dump(value, f)
+    return value
 
-    Each entry is a date the company started using a symbol. The value is
-    None when the lookup failed, and [] when Massive has no record.
+
+def fetch_listing(day):
+    """US common stocks listed on `day` (ISO date), including since-delisted ones.
+
+    Returns list of {ticker, name, cik, figi} on the major exchanges.
     """
+    def fetch():
+        rows, truncated = fetch_all_rest("/v3/reference/tickers", {
+            "market": "stocks", "active": "true", "type": "CS", "limit": 1000, "date": day})
+        if truncated:
+            # Rows arrive alphabetically, so a capped pull is a biased slice.
+            raise RuntimeError(f"Listing for {day} hit the row cap")
+        return [{"ticker": r["ticker"], "name": r.get("name"), "cik": r.get("cik"),
+                 "figi": r.get("composite_figi")}
+                for r in rows if r.get("primary_exchange") in _MAJOR_EXCHANGES]
+    return _cached_json(f"listing_v2_{day}.json", fetch)
+
+
+def fetch_market_caps(day, tickers):
+    """Market caps as of `day`. Returns (dict[ticker] -> cap or None, n_failed).
+
+    None means Massive has no market cap. Failed lookups are left out of the
+    dict and the cache, so the next run retries them.
+    """
+    path = os.path.join(CACHE_DIR, f"caps_{day}.json")
+    caps = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            caps = json.load(f)
+    missing = [tk for tk in tickers if tk not in caps]
+
     def get_one(tk):
         try:
-            body, _ = client.get(f"/vX/reference/tickers/{tk}/events", {"types": "ticker_change"})
+            body, _ = client.get(f"/v3/reference/tickers/{tk}", {"date": day})
         except FetchError as e:
-            return tk, [] if e.status_code == 404 else None
-        events = (body.get("results") or {}).get("events") or []
-        pairs = [(e["date"], (e.get("ticker_change") or {}).get("ticker")) for e in events]
-        return tk, sorted(pairs, key=lambda x: x[0], reverse=True)
+            return tk, None, e.status_code != 404
+        return tk, (body.get("results") or {}).get("market_cap"), False
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        return dict(pool.map(get_one, tickers))
+    n_failed = 0
+    if missing:
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            for tk, cap, failed in pool.map(get_one, missing):
+                if failed:
+                    n_failed += 1
+                else:
+                    caps[tk] = cap
+        with open(path, "w") as f:
+            json.dump(caps, f)
+    return {tk: caps[tk] for tk in tickers if tk in caps}, n_failed
 
 
-def _company_prices(raw, ticker, events):
-    """Return (prices, former_symbols, trimmed) for the company now using `ticker`.
+def fetch_splits_after(day):
+    """Splits in the week after `day`. Returns dict[ticker] -> new shares per old."""
+    rows, _ = fetch_all_rest("/v3/reference/splits", {
+        "execution_date.gt": day, "limit": 1000,
+        "execution_date.lte": (date.fromisoformat(day) + timedelta(days=7)).isoformat()})
+    return {r["ticker"]: r["split_to"] / r["split_from"] for r in rows
+            if r.get("split_to") and r.get("split_from")}
 
-    Daily bars are keyed by symbol, so a reused symbol mixes two securities
-    (SPCX was a fund before SpaceX listed). Drop bars from before the company
-    took the symbol, and carry on with its former symbol when there is one.
 
-    The event feed also has entries where the symbol stayed put, such as XOM on
-    2026-07-02, so an event only counts if the bars agree: either the symbol
-    was not trading the session before, or the former symbol stopped that day.
+def link_securities(listings, raw):
+    """Follow each security through monthly listings, across symbol changes.
+
+    `listings` is dict[Timestamp] -> rows from fetch_listing, and `raw` is the
+    close panel keyed by symbol. Returns list of {symbols: {date: symbol},
+    ciks: [oldest, ..., newest], name, figi}.
+
+    The same symbol next month is the same security if its FIGI or CIK matches,
+    or if it kept trading without a break. The second test covers holding
+    company reorganizations, which replace both IDs (XOM in 2026). A new symbol continues a security that just lost its old one
+    when the FIGI or CIK matches and the price carries on.
     """
-    prices = raw[ticker].copy()
-    symbol, former, trimmed = ticker, [], False
+    securities, holder, by_figi, by_cik = [], {}, {}, defaultdict(list)
 
-    def traded(sym, i):
-        return sym in raw.columns and pd.notna(raw[sym].iloc[i])
+    def same_company(sec, row):
+        known = [(a, b) for a, b in ((sec["figi"], row["figi"]), (sec["ciks"][-1:], [row["cik"]]))
+                 if a and b and b != [None]]
+        return not known or any(a == b for a, b in known)
 
-    for n, (event_date, event_symbol) in enumerate(events):
-        if event_symbol != symbol:
+    def kept_trading(sec, symbol, t):
+        last_t, last_symbol = next(reversed(sec["symbols"].items()))
+        # A company that moved on (Barrick, GOLD to B) has no claim to the old symbol
+        if last_symbol != symbol or symbol not in raw.columns:
+            return False
+        bars = raw[symbol].loc[last_t:t]
+        traded = np.flatnonzero(bars.notna().to_numpy())
+        if len(traded) < 2 or traded[0] > _REUSE_GAP_SESSIONS                 or np.diff(traded).max() > _REUSE_GAP_SESSIONS:
+            return False
+        steps = (bars.dropna() / bars.dropna().shift(1)).iloc[1:]
+        return steps.between(*_CONTINUITY).all()
+
+    def price_carries_on(sec, symbol, t):
+        last_t, old = next(reversed(sec["symbols"].items()))
+        if old not in raw.columns or symbol not in raw.columns:
+            return False
+        before = raw[old].loc[last_t:t].dropna()
+        if before.empty:
+            return False
+        after = raw[symbol].loc[before.index[-1]:].iloc[1:].dropna()
+        return not after.empty and _CONTINUITY[0] < after.iloc[0] / before.iloc[-1] < _CONTINUITY[1]
+
+    for t in sorted(listings):
+        rows = {r["ticker"]: r for r in listings[t]}
+        assigned = {}
+        for symbol, row in rows.items():
+            sec = holder.get(symbol)
+            if sec is not None and (same_company(sec, row) or kept_trading(sec, symbol, t)):
+                assigned[symbol] = sec
+        taken = {id(s) for s in assigned.values()}
+        for symbol, row in rows.items():
+            if symbol in assigned:
+                continue
+            candidates = [by_figi.get(row["figi"])] if row["figi"] else []
+            candidates += by_cik[row["cik"]] if row["cik"] else []
+            sec = next((s for s in candidates if s is not None and id(s) not in taken
+                        and price_carries_on(s, symbol, t)), None)
+            if sec is None:
+                sec = {"symbols": {}, "ciks": [], "name": None, "figi": None}
+                securities.append(sec)
+            assigned[symbol] = sec
+            taken.add(id(sec))
+        for symbol, sec in assigned.items():
+            row = rows[symbol]
+            sec["symbols"][t] = symbol
+            sec["name"] = row["name"] or sec["name"]
+            sec["figi"] = row["figi"] or sec["figi"]
+            if row["cik"] and row["cik"] not in sec["ciks"]:
+                sec["ciks"].append(row["cik"])
+                by_cik[row["cik"]].append(sec)
+            if row["figi"]:
+                by_figi[row["figi"]] = sec
+            holder[symbol] = sec
+    return securities
+
+
+def security_prices(sec, raw, month_ends, until=None):
+    """Closes for one security, using each symbol only while it held it.
+
+    `until` is the last date its final symbol can be used, for when another
+    security was listed under it later.
+    """
+    out = pd.Series(np.nan, index=raw.index)
+    held = list(sec["symbols"].items())
+    first_t = held[0][0]
+    # Bars before the first listing may be another security's, except at the
+    # start of the window, where there is no earlier listing to check.
+    start = raw.index[0] if first_t == month_ends[0] else first_t
+    for (t, symbol), (next_t, next_symbol) in zip(held, held[1:] + [(None, None)]):
+        if symbol not in raw.columns:
+            start = next_t
             continue
-        i = raw.index.searchsorted(pd.Timestamp(event_date))
-        if i == 0:
-            break
-        if i == len(raw):
-            continue
-        prev = events[n + 1][1] if n + 1 < len(events) else None
-        handover = prev != symbol and traded(prev, i - 1) and not traded(prev, i)
-        if traded(symbol, i - 1) and not handover:
-            continue
-        trimmed = trimmed or bool(prices.iloc[:i].notna().any())
-        prices.iloc[:i] = np.nan
-        if not handover or not prices.notna().any():
-            break
-        # A later split adjusts only the new symbol's bars. Don't join across that.
-        ratio = prices.loc[prices.first_valid_index()] / raw[prev].iloc[i - 1]
-        if not 0.7 < ratio < 1.43:
-            break
-        prices.iloc[:i] = raw[prev].iloc[:i]
-        symbol = prev
-        former.append(prev)
-    return prices, former, trimmed
-
-
-def build_price_panel(universe, start, end, s3=None):
-    """Pull daily aggregates for window. Returns (pivot, symbol_notes).
-
-    pivot is a DataFrame (date x ticker) of close prices for universe tickers
-    only, following each company across symbol changes. symbol_notes has
-    `joined` (ticker -> former symbols used), `trimmed` (tickers whose bars
-    from another security were dropped) and `unchecked` (lookup failed)."""
-    own_tickers = [t["ticker"] for t in universe]
-    symbol_events = fetch_symbol_events(own_tickers)
-    tickers = set(own_tickers)
-    for events in symbol_events.values():
-        tickers.update(sym for _, sym in events or [] if sym)
-    days = trading_days(start, end)
-    print(f"Pulling {len(days)} day-buckets for {len(own_tickers)} tickers...", file=sys.stderr)
-
-    use_flat = s3 is not None
-
-    def fetch_one(d):
-        if use_flat:
-            df = fetch_day_flatfile(s3, d)
-            if df is None:
-                # Fall back per-day to REST if flat-file is missing
-                df = fetch_day_rest(d)
+        if next_t is not None and next_symbol == symbol:
+            bars = raw[symbol].loc[start:next_t]
+            start = next_t
+        elif next_t is not None:
+            bars = raw[symbol].loc[start:next_t].dropna()
+            # The new symbol takes over the session after the old one stops.
+            start = raw.index[raw.index.searchsorted(bars.index[-1]) + 1] if len(bars) else next_t
         else:
-            df = fetch_day_rest(d)
-        if df is None:
-            return None
-        # Filter to universe tickers and their former symbols (massive bandwidth saver)
-        return df[df["ticker"].isin(tickers)][["ticker", "c", "date"]]
+            # Left the listings, or the window ended. Keep its bars until the
+            # symbol goes quiet, after which it may be someone else's.
+            bars = raw[symbol].loc[start:until]
+            tail = bars.loc[t:]
+            traded = np.flatnonzero(tail.notna().to_numpy())
+            breaks = np.flatnonzero(np.diff(traded) > _REUSE_GAP_SESSIONS)
+            if len(breaks):
+                bars = bars.loc[:tail.index[traded[breaks[0]]]]
+        bars = bars.dropna()
+        out.loc[bars.index] = bars
+    return out
 
-    frames = []
-    t0 = time.time()
-    done = 0
+
+def build_panel(target_size, start, end, s3=None):
+    """Build the top-N universe at each month end, and prices for every member.
+
+    Returns (prices, members, securities, stats):
+        prices: DataFrame (date x key), where key is the security's latest symbol
+        members: dict[month_end] -> Series (key -> market cap that day)
+        securities: dict[key] -> security from link_securities
+        stats: counts for the payload
+    """
+    days = trading_days(start, end)
+    print(f"Pulling {len(days)} day-buckets...", file=sys.stderr)
+
+    def fetch_day(d):
+        df = fetch_day_flatfile(s3, d) if s3 is not None else None
+        # Fall back per-day to REST if the flat-file is missing
+        return df if df is not None else fetch_day_rest(d)
+
+    # Every day is cached on disk, so hold only the dates until the listings
+    # say which symbols to keep. The full market does not fit comfortably.
     with ThreadPoolExecutor(max_workers=16) as pool:
-        for r in pool.map(fetch_one, days):
-            done += 1
-            if done % 50 == 0:
-                elapsed = time.time() - t0
-                print(f"  {done}/{len(days)} days fetched ({elapsed:.0f}s)", file=sys.stderr)
-            if r is not None:
-                frames.append(r)
-    if not frames:
+        traded = [d for d, ok in zip(days, pool.map(lambda d: fetch_day(d) is not None, days)) if ok]
+    if not traded:
         raise RuntimeError("No daily data fetched")
-    panel = pd.concat(frames, ignore_index=True)
-    panel["date"] = pd.to_datetime(panel["date"])
-    pivot = panel.pivot_table(index="date", columns="ticker", values="c", aggfunc="last")
-    raw = pivot.sort_index()
+    index = pd.DatetimeIndex(traded)
+    # Last trading day of each month. The current month uses its latest day:
+    # no forward return yet, so it never enters IC.
+    month_ends = list(index.to_series().groupby(index.to_period("M")).max())
 
-    notes = {"joined": {}, "trimmed": [],
-             "unchecked": sorted(tk for tk, ev in symbol_events.items() if ev is None)}
-    columns = {}
-    for tk in sorted(set(own_tickers) & set(raw.columns)):
-        columns[tk], former, trimmed = _company_prices(raw, tk, symbol_events[tk] or [])
-        if former:
-            notes["joined"][tk] = former
-        if trimmed:
-            notes["trimmed"].append(tk)
-    pivot = pd.DataFrame(columns)
-    print(f"  panel shape: {pivot.shape} (days x tickers)", file=sys.stderr)
-    print(f"  Symbol changes: joined {notes['joined']}, trimmed {notes['trimmed']}", file=sys.stderr)
-    if notes["unchecked"]:
-        print(f"  WARN: symbol history lookup failed for {len(notes['unchecked'])} names", file=sys.stderr)
-    return pivot, notes
+    print(f"Pulling listings for {len(month_ends)} month ends...", file=sys.stderr)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        listings = dict(zip(month_ends, pool.map(
+            lambda t: fetch_listing(t.strftime("%Y-%m-%d")), month_ends)))
+    symbols = {r["ticker"] for rows in listings.values() for r in rows}
+
+    def load_day(d):
+        df = fetch_day(d)
+        return df.loc[df["ticker"].isin(symbols), ["ticker", "c", "date"]]
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        panel = pd.concat(pool.map(load_day, traded), ignore_index=True)
+    panel["date"] = pd.to_datetime(panel["date"])
+    raw = panel.pivot_table(index="date", columns="ticker", values="c", aggfunc="last").sort_index()
+
+    securities = link_securities(listings, raw)
+
+    # Rank by market cap as of each month end
+    members_by_id, last_seen, cutoff, n_failed = {}, {}, None, 0
+    for t in month_ends:
+        day = t.strftime("%Y-%m-%d")
+        close = raw.loc[t]
+        listed = {i: s["symbols"][t] for i, s in enumerate(securities) if t in s["symbols"]}
+
+        def needs_lookup(i, symbol):
+            cap, price = last_seen.get(i, (None, None))
+            now = close.get(symbol)
+            if cutoff is None or not cap or not price or not now or pd.isna(now):
+                return True
+            change = now / price
+            # A huge move may be a split or spin-off that the estimate gets wrong
+            return cap * change >= _CAP_RECHECK_SHARE * cutoff or not 0.5 < change < 2
+
+        ask = {i: sym for i, sym in listed.items() if needs_lookup(i, sym)}
+        caps, failed = fetch_market_caps(day, list(ask.values()))
+        n_failed += failed
+        splits = fetch_splits_after(day)
+        ranked = {}
+        for i, sym in ask.items():
+            if caps.get(sym):
+                ranked[i] = float(caps[sym])
+                cap, price = last_seen.get(i, (None, None))
+                if sym in splits and cap and price:
+                    # Massive can apply a split to the share count before the
+                    # price. SMCI showed $244B, not $24B, on 2024-09-30.
+                    jump = ranked[i] / (cap * close.get(sym, np.nan) / price)
+                    if 0.75 < jump / splits[sym] < 1.33 and not 0.75 < jump < 1.33:
+                        ranked[i] /= splits[sym]
+                last_seen[i] = (ranked[i], close.get(sym))
+        top = pd.Series(ranked, dtype=float).sort_values(ascending=False).head(target_size)
+        if top.empty:
+            raise RuntimeError(f"No market caps returned for {day}")
+        cutoff = top.iloc[-1]
+        members_by_id[t] = top
+        print(f"  {day}: {len(listed)} listed, {len(ask)} looked up, "
+              f"cutoff ${cutoff / 1e9:.1f}B", file=sys.stderr)
+
+    # Name each member by its latest symbol. If two held the same one, the
+    # earlier holder gets the month it was last listed.
+    ids = sorted({i for top in members_by_id.values() for i in top.index},
+                 key=lambda i: max(securities[i]["symbols"]), reverse=True)
+    key_of, by_key = {}, {}
+    for i in ids:
+        last_t, key = next(reversed(securities[i]["symbols"].items()))
+        if key in by_key:
+            key = f"{key} (to {last_t:%Y-%m})"
+        key_of[i] = key
+        by_key[key] = securities[i]
+    listed_under = defaultdict(list)
+    for s in securities:
+        for t, sym in s["symbols"].items():
+            listed_under[sym].append(t)
+
+    def last_usable(sec):
+        last_t, sym = next(reversed(sec["symbols"].items()))
+        later = [t for t in listed_under[sym] if t > last_t]
+        return min(later) - timedelta(days=1) if later else None
+
+    prices = pd.DataFrame({k: security_prices(by_key[k], raw, month_ends, last_usable(by_key[k]))
+                           for k in sorted(by_key)})
+    members = {t: top.rename(index=key_of) for t, top in members_by_id.items()}
+    stats = {
+        "n_distinct": len(by_key),
+        "n_delisted": sum(month_ends[-1] not in s["symbols"] for s in by_key.values()),
+        "n_failed": n_failed,
+        "joined": {k: list(dict.fromkeys(s["symbols"].values()))[:-1]
+                   for k, s in sorted(by_key.items()) if len(set(s["symbols"].values())) > 1},
+    }
+    print(f"  {stats['n_distinct']} distinct members, {stats['n_delisted']} since delisted",
+          file=sys.stderr)
+    return prices, members, by_key, stats
 
 
 # ----- Fundamentals (value + quality) -----
-
-
-# Shares-outstanding fallback chain (matches C12 in run-valuation-sanity-check.py).
-# Income-statement keys, ordered from preferred (point-in-time, diluted) to last-resort.
-_SHARES_FIELDS = (
-    "weighted_average_diluted_shares_outstanding",
-    "weighted_average_basic_shares_outstanding",
-    "weighted_shares_outstanding",
-    "share_class_shares_outstanding",
-)
 
 
 # C11.b-style fallback chains for the fundamentals fields the factor panel
@@ -468,51 +571,12 @@ def _pick_from_filing(fin, section, fields):
     return None, None
 
 
-def _pick_shares_from_filing(fin):
-    """Extract a shares value from one filing's `financials` blob.
-    Returns (value, source_field) or (None, None)."""
-    inc = (fin or {}).get("income_statement") or {}
-    for field in _SHARES_FIELDS:
-        node = inc.get(field) or {}
-        v = node.get("value")
-        if v is not None:
-            try:
-                fv = float(v)
-            except (TypeError, ValueError):
-                continue
-            if fv > 0:
-                return fv, field
-    return None, None
-
-
 _FUNDAMENTALS_STATEMENTS = ("income_statement", "balance_sheet")
 
-# Reported and listed share counts this many times apart are in different
-# units, not just diluted vs basic or a buyback.
-_SHARE_UNIT_MISMATCH = 5.0
+def fetch_fundamentals(securities):
+    """Pull quarterly filings per security for point-in-time use.
 
-
-def _align_share_units(filings, listed_shares):
-    """Rescale filing share counts to the listed class, in place.
-
-    Filings report one count per company. For BRK.A that is in Class B
-    equivalents, 1,500 per A share, so shares x price overstates market cap
-    1,500-fold. `listed_shares` (ticker details) is in units of the ticker's
-    own class. `filings` must be sorted most-recent first.
-    """
-    reported = next((f["shares"] for f in filings if f["shares"]), None)
-    if not reported or not listed_shares:
-        return
-    ratio = listed_shares / reported
-    if 1 / _SHARE_UNIT_MISMATCH < ratio < _SHARE_UNIT_MISMATCH:
-        return
-    for f in filings:
-        if f["shares"]:
-            f["shares"] *= ratio
-
-
-def fetch_fundamentals(universe, renamed=()):
-    """Pull up to ~5 years of quarterly filings per ticker for point-in-time use.
+    `securities` is dict[key] -> security from link_securities.
 
     C2/C4: prior implementation pulled a single most-recent annual filing per
     ticker, which forced both the value factor (mcap proxy) and the quality
@@ -523,11 +587,9 @@ def fetch_fundamentals(universe, renamed=()):
 
     Returns
     -------
-    dict[ticker] -> list[dict] (most-recent first), where each dict has:
+    dict[key] -> list[dict] (most-recent first), where each dict has:
         period_of_report_date: ISO date string ('YYYY-MM-DD')
         public_date: ISO date the quarter's 10-Q or 10-K was first filed
-        shares: float or None  (via _SHARES_FIELDS fallback chain)
-        shares_source: str or None
         book_equity: float or None  (via _EQUITY_FIELDS fallback chain)
         book_equity_source: str or None
         net_income: float or None  (via _NET_INCOME_FIELDS fallback chain)
@@ -535,37 +597,41 @@ def fetch_fundamentals(universe, renamed=()):
         revenue: float or None  (via _REVENUE_FIELDS fallback chain)
         revenue_source: str or None
 
-    `renamed` holds tickers that changed symbol in the window. Their older
-    quarters are filed under the former symbol, so they are looked up by CIK.
+    Looks up by every CIK the security was listed under. A ticker lookup can
+    return another company's quarters, and misses those filed under a former
+    symbol. A single CIK is not enough: XOM got a new one in 2026 and its
+    history stayed under the old.
 
-    Cache is keyed by ticker, and only names without cached filings are
-    fetched, so it can be shared across universes. Bump the filename when the schema changes
-    so a stale single-annual cache from a prior run isn't reused.
+    Only securities without cached filings are fetched, so the cache can be
+    shared across universes. Bump the filename when the schema changes.
     """
-    print(f"Pulling point-in-time fundamentals for {len(universe)} names...", file=sys.stderr)
-    # v5 cache file: v3 has no public_date and unaligned share units, and v4
-    # misses quarters filed under a former symbol. Don't reuse them.
-    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v5.json")
+    print(f"Pulling point-in-time fundamentals for {len(securities)} names...", file=sys.stderr)
+    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v6.json")
     cached = {}
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             cached = json.load(f)
-    out = {t["ticker"]: cached.get(t["ticker"]) or [] for t in universe}
-    missing = [t for t in universe if not out[t["ticker"]]]
+    # A symbol alone can mean different companies at different times
+    cache_key = {k: "|".join([k, *s["ciks"]]) for k, s in securities.items()}
+    out = {k: cached.get(cache_key[k]) or [] for k in securities}
+    missing = [k for k in securities if not out[k]]
     if not missing:
         return out
 
-    def get_one(tk, listed_shares):
+    def get_one(key):
+        sec = securities[key]
+        ticker = next(reversed(sec["symbols"].values()))
         try:
-            # quarterly cadence x 80 rows = up to ~20 years of history per ticker;
+            # quarterly cadence x 80 rows = up to ~20 years of history;
             # public_date filter is applied client-side at each rebalance.
-            rows = fetch_quarterly_financials(
-                client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS)
-            cik = next((r["cik"] for r in rows if r.get("cik")), None)
-            if cik and tk in renamed:
-                rows = fetch_quarterly_financials(
-                    client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS, cik=cik)
-            filing_dates = fetch_original_filing_dates(client, cik) if cik else []
+            by_period = {}
+            for cik in reversed(sec["ciks"]):
+                for r in fetch_quarterly_financials(
+                        client, ticker, limit=80, statements=_FUNDAMENTALS_STATEMENTS, cik=cik):
+                    by_period.setdefault(r["end_date"], r)
+            rows = list(by_period.values())
+            filing_dates = sorted(d for c in sec["ciks"]
+                                  for d in fetch_original_filing_dates(client, c)) if rows else []
             filings = []
             for r in rows:
                 porp = r.get("end_date")
@@ -575,12 +641,9 @@ def fetch_fundamentals(universe, renamed=()):
                 equity_val, equity_src = _pick_from_filing(fin, "balance_sheet", _EQUITY_FIELDS)
                 ni_val, ni_src = _pick_from_filing(fin, "income_statement", _NET_INCOME_FIELDS)
                 rev_val, rev_src = _pick_from_filing(fin, "income_statement", _REVENUE_FIELDS)
-                shares_val, shares_source = _pick_shares_from_filing(fin)
                 filings.append({
                     "period_of_report_date": porp,
                     "public_date": public_date(porp, filing_dates),
-                    "shares": shares_val,
-                    "shares_source": shares_source,
                     "book_equity": equity_val,
                     "book_equity_source": equity_src,
                     "net_income": ni_val,
@@ -591,18 +654,16 @@ def fetch_fundamentals(universe, renamed=()):
             # Most-recent first (the API returns desc, but be explicit so
             # the lookup helpers can stop at the first hit).
             filings.sort(key=lambda x: x["period_of_report_date"], reverse=True)
-            _align_share_units(filings, listed_shares)
-            return tk, filings
+            return key, filings
         except Exception:
-            return tk, []
+            return key, []
 
     with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = {pool.submit(get_one, t["ticker"], t.get("shares_outstanding")): t["ticker"]
-                   for t in missing}
+        futures = [pool.submit(get_one, k) for k in missing]
         done = 0
         for f in as_completed(futures):
-            tk, filings = f.result()
-            out[tk] = filings
+            key, filings = f.result()
+            out[key] = filings
             done += 1
             if done % 50 == 0:
                 print(f"  {done}/{len(missing)} fundamentals fetched", file=sys.stderr)
@@ -611,7 +672,7 @@ def fetch_fundamentals(universe, renamed=()):
         print("  WARN: no fundamentals returned for any name; value and quality "
               "factors will be empty", file=sys.stderr)
         return out
-    cached.update(out)
+    cached.update({cache_key[k]: v for k, v in out.items()})
     with open(cache_path, "w") as f:
         json.dump(cached, f)
     return out
@@ -649,8 +710,12 @@ def _winsorize_series(s, low=0.01, high=0.99):
     return s.clip(lower=lo, upper=hi)
 
 
-def compute_factor_panel(prices, fundamentals, universe):
+def compute_factor_panel(prices, fundamentals, members):
     """Compute monthly factor scores. Returns (factors, raw, monthly_idx, coverage).
+
+    `members` is dict[month_end] -> Series (key -> market cap that day). Only
+    that month's members are scored, so each cross-section is what was
+    knowable at the time.
 
     `factors` and `raw` are dict[factor_name] -> DataFrame (month_end x ticker).
     `coverage` is list[dict] (one per rebalance date) capturing universe size,
@@ -658,15 +723,7 @@ def compute_factor_panel(prices, fundamentals, universe):
     counts. Surfaces the silent-failure mode where Massive's sparse financials
     feed drops names from value / quality / size at every rebalance.
     """
-    # Size factor needs market_cap metadata from the universe row.
-    mcap_lookup = {u["ticker"]: u.get("market_cap") for u in universe}
-
-    # Monthly rebalance dates: last trading day of each month in the price index.
-    # Not resample("ME"), which labels with calendar month ends; those miss the
-    # price index whenever a month ends on a weekend or holiday. The current
-    # month uses its latest day: no forward return yet, so it never enters IC.
-    days = prices.dropna(how="all").index
-    monthly_idx = pd.DatetimeIndex(days.to_series().groupby(days.to_period("M")).max())
+    monthly_idx = pd.DatetimeIndex(sorted(members))
     print(f"Computing factors over {len(monthly_idx)} monthly rebalance dates...", file=sys.stderr)
 
     # Daily log returns
@@ -677,17 +734,15 @@ def compute_factor_panel(prices, fundamentals, universe):
 
     # Per-rebalance coverage diagnostics. Indexed by rebalance date (ISO string).
     # Each rebalance gets its own dict so we can emit per_rebalance_coverage in
-    # the canonical JSON output. Universe size = columns present in prices at
-    # that rebalance (post continuous-trading filter).
+    # the canonical JSON output. Universe size = members at that rebalance.
     coverage_by_date = {}
-    universe_size = len(prices.columns)
 
     def _init_coverage(t):
         key = pd.Timestamp(t).strftime("%Y-%m-%d")
         if key not in coverage_by_date:
             coverage_by_date[key] = {
                 "rebalance_date": key,
-                "universe_size": universe_size,
+                "universe_size": len(members[t]),
                 "factor_coverage": {},
             }
         return coverage_by_date[key]
@@ -696,7 +751,7 @@ def compute_factor_panel(prices, fundamentals, universe):
         c = _init_coverage(t)
         c["factor_coverage"][factor_label] = {
             "n_scored": int(n_scored),
-            "coverage_pct": round(n_scored / universe_size, 4) if universe_size else 0.0,
+            "coverage_pct": round(n_scored / len(members[t]), 4),
             "dropped_for_reason": {k: int(v) for k, v in dropped_for_reason.items() if v},
         }
 
@@ -710,14 +765,14 @@ def compute_factor_panel(prices, fundamentals, universe):
         dropped = defaultdict(int)
         if t_loc < 252:
             # No name has 12M of history here; record all as dropped and skip
-            _record(t, "momentum", 0, {"insufficient_history": universe_size})
+            _record(t, "momentum", 0, {"insufficient_history": len(members[t])})
             continue
         p_recent = prices.iloc[t_loc - 21]
         p_far = prices.iloc[t_loc - 252]
-        score = (p_recent / p_far) - 1.0
+        score = ((p_recent / p_far) - 1.0).reindex(members[t].index)
         # Count dropped names (missing price 1M or 12M back)
         n_scored = int(score.notna().sum())
-        n_missing = universe_size - n_scored
+        n_missing = len(members[t]) - n_scored
         if n_missing:
             dropped["missing_price_history"] = n_missing
         _record(t, "momentum", n_scored, dropped)
@@ -738,13 +793,14 @@ def compute_factor_panel(prices, fundamentals, universe):
             continue
         dropped = defaultdict(int)
         if t_loc < 252:
-            _record(t, "low_vol", 0, {"insufficient_history": universe_size})
+            _record(t, "low_vol", 0, {"insufficient_history": len(members[t])})
             continue
-        window = log_ret.iloc[t_loc - 252:t_loc]
-        vol = window.std() * math.sqrt(252)
+        window = log_ret.iloc[t_loc - 252:t_loc].reindex(columns=members[t].index)
+        # A recent listing has too few returns to call it a 12M volatility
+        vol = window.std().where(window.count() >= 0.8 * 252) * math.sqrt(252)
         score = 1.0 / vol.replace(0, np.nan)
         n_scored = int(score.notna().sum())
-        n_missing = universe_size - n_scored
+        n_missing = len(members[t]) - n_scored
         if n_missing:
             dropped["insufficient_history"] = n_missing
         _record(t, "low_vol", n_scored, dropped)
@@ -757,36 +813,15 @@ def compute_factor_panel(prices, fundamentals, universe):
     raw["Low-Vol (1/realiz)"] = pd.DataFrame(lv_raw) if lv_raw else pd.DataFrame()
 
     # Size: log(market_cap). Negative-rank: smaller mcap scores higher (classic
-    # size factor, "small minus big"). Uses point-in-time mcap = historical
-    # shares × close at rebalance. Same drop semantics as value (missing filing
-    # or missing shares = no score for this name this rebalance).
+    # size factor, "small minus big"). Uses the market cap Massive reports for
+    # that day. Don't rebuild it as filed shares x close: closes are adjusted
+    # for later splits and filed share counts are not, so anything that split
+    # later looks too small.
     sz_scores, sz_raw = [], []
     for t in monthly_idx:
-        if t not in prices.index:
-            continue
-        p_t = prices.loc[t]
-        scores = {}
         dropped = defaultdict(int)
-        for tk in prices.columns:
-            filings = fundamentals.get(tk) or []
-            filing = _latest_filing_before(filings, t)
-            if filing is None:
-                dropped["missing_filing"] += 1
-                continue
-            shares_t = filing.get("shares")
-            pt = p_t.get(tk)
-            if shares_t is None:
-                dropped["missing_shares"] += 1
-                continue
-            if pt is None or not (pt > 0):
-                dropped["missing_price"] += 1
-                continue
-            mcap_t = float(shares_t) * float(pt)
-            if mcap_t <= 0:
-                dropped["non_positive_mcap"] += 1
-                continue
-            # Negate so "smaller cap = higher score" (small-minus-big convention)
-            scores[tk] = -math.log(mcap_t)
+        # Negate so "smaller cap = higher score" (small-minus-big convention)
+        scores = {tk: -math.log(cap) for tk, cap in members[t].items()}
         _record(t, "size", len(scores), dropped)
         if not scores:
             continue
@@ -802,38 +837,20 @@ def compute_factor_panel(prices, fundamentals, universe):
     # Value: 1 / (P/B) = book_equity / market_cap, point-in-time at each rebalance.
     val_scores, val_raw = [], []
     for t in monthly_idx:
-        if t not in prices.index:
-            continue
-        p_t = prices.loc[t]
         scores = {}
         dropped = defaultdict(int)
-        for tk in prices.columns:
+        for tk, mcap_t in members[t].items():
             filings = fundamentals.get(tk) or []
             filing = _latest_filing_before(filings, t)
             if filing is None:
                 dropped["missing_filing"] += 1
                 continue
             be = filing.get("book_equity")
-            shares_t = filing.get("shares")
-            pt = p_t.get(tk)
             if be is None:
                 dropped["missing_equity"] += 1
                 continue
-            if shares_t is None:
-                dropped["missing_shares"] += 1
-                continue
-            if pt is None or not (pt > 0):
-                dropped["missing_price"] += 1
-                continue
             if be <= 0:
                 dropped["negative_or_zero_equity"] += 1
-                continue
-            if shares_t <= 0:
-                dropped["non_positive_shares"] += 1
-                continue
-            mcap_t = float(shares_t) * float(pt)
-            if mcap_t <= 0:
-                dropped["non_positive_mcap"] += 1
                 continue
             scores[tk] = float(be) / mcap_t
         _record(t, "value", len(scores), dropped)
@@ -851,7 +868,7 @@ def compute_factor_panel(prices, fundamentals, universe):
     for t in monthly_idx:
         scores = {}
         dropped = defaultdict(int)
-        for tk in prices.columns:
+        for tk in members[t].index:
             filings = fundamentals.get(tk) or []
             filing = _latest_filing_before(filings, t)
             if filing is None:
@@ -896,11 +913,16 @@ def compute_factor_panel(prices, fundamentals, universe):
 
 
 def forward_returns(prices, rebal_dates, horizon_months):
-    """For each rebalance date t, compute return from t to t + horizon trading days."""
+    """For each rebalance date t, compute return from t to t + horizon trading days.
+
+    A name that stops trading before then is held at its last close. Dropping
+    it would remove exactly the names that failed or were bought out.
+    """
     # Convert horizon months to trading days (21/mo approximation)
     h_days = horizon_months * 21
     rets = {}
     idx = prices.index
+    last_close = prices.ffill()
     for t in rebal_dates:
         try:
             t_loc = idx.get_loc(t)
@@ -909,7 +931,7 @@ def forward_returns(prices, rebal_dates, horizon_months):
         fwd_loc = t_loc + h_days
         if fwd_loc >= len(idx):
             continue
-        r = (prices.iloc[fwd_loc] / prices.iloc[t_loc]) - 1
+        r = (last_close.iloc[fwd_loc] / prices.iloc[t_loc]) - 1
         rets[t] = r
     return pd.DataFrame(rets).T
 
@@ -1070,7 +1092,7 @@ def compute_signal_correlation(factor_dfs):
     return names, matrix.tolist()
 
 
-def current_deciles(factor_df, raw_df, n_top=5, factor_name="", universe_meta=None):
+def current_deciles(factor_df, raw_df, n_top=5, factor_name="", names=None):
     """Return (top_5, bottom_5) at the most recent rebalance date.
     Ranks on factor_df (clamped) but displays from raw_df (unclamped) so the
     membership block shows real values, not the winsorization cap."""
@@ -1084,7 +1106,7 @@ def current_deciles(factor_df, raw_df, n_top=5, factor_name="", universe_meta=No
     # Use clamped values to find tail names, raw to display the value
     bottom_names = s.sort_values(ascending=True).head(n_top).index
     top_names = s.sort_values(ascending=False).head(n_top).index
-    name_lookup = {u["ticker"]: u.get("name") for u in (universe_meta or [])}
+    name_lookup = names or {}
     def to_entry(ticker, factor_name):
         rv = raw_last.get(ticker)
         return {
@@ -1346,14 +1368,14 @@ def run(
     """Run multi-factor IC + decile-spread study over a US equity universe.
 
     Args:
-        universe_size: top N by current market cap. Default 200.
+        universe_size: top N by market cap at each month end. Default 200.
         years: backtest window length. Default 3.0.
         end_date: end date YYYY-MM-DD. Default today.
         interface: 'auto' | 'flat-files' | 'rest'. Default 'auto'.
         debug_factor: print debug info to stderr.
         client_: reuse an existing MassiveClient.
 
-    Note: this is a HEAVY workflow. Cold runs take 8-20 minutes; warm cache <2min.
+    Note: this is a HEAVY workflow. Cold runs take 20-40 minutes; warm cache about 2.
     """
     global client
     if client_ is not None:
@@ -1389,30 +1411,19 @@ def run(
                     "interface='flat-files' requested but key is not entitled."
                 )
 
-    # Universe
-    (universe, universe_candidates_pulled, universe_truncated,
-     universe_lookup_failures) = _build_factor_universe(args.universe_size)
-    print(f"Universe: {len(universe)} names", file=sys.stderr)
-
-    # Price panel
-    prices, symbol_notes = build_price_panel(universe, start_d, end_d, s3=s3)
-
-    # Filter to names with continuous-ish trading history (>=80% of days)
-    coverage = prices.notna().mean()
-    keep = coverage[coverage >= 0.8].index
-    dropped = len(prices.columns) - len(keep)
-    prices = prices[keep]
-    universe = [u for u in universe if u["ticker"] in keep]
-    print(f"Continuous-trading filter dropped {dropped}; kept {len(universe)}", file=sys.stderr)
+    # Universe and prices
+    prices, members, securities, universe_stats = build_panel(
+        args.universe_size, start_d, end_d, s3=s3)
+    names = {k: sec["name"] for k, sec in securities.items()}
 
     # Fundamentals
-    fundamentals = fetch_fundamentals(universe, renamed=symbol_notes["joined"])
-    n_with_fund = sum(1 for v in fundamentals.values() if v is not None)
-    print(f"Fundamentals coverage: {n_with_fund}/{len(universe)}", file=sys.stderr)
+    fundamentals = fetch_fundamentals(securities)
+    n_with_fund = sum(1 for v in fundamentals.values() if v)
+    print(f"Fundamentals coverage: {n_with_fund}/{len(securities)}", file=sys.stderr)
 
     # Factors
     factor_panels, factor_raw, monthly_idx, per_rebalance_coverage = compute_factor_panel(
-        prices, fundamentals, universe
+        prices, fundamentals, members
     )
 
     # Threshold pass: per-factor coverage summary. Drops fire BEFORE IC compute
@@ -1456,7 +1467,7 @@ def run(
         ds_3m, _ = compute_decile_spread(df, prices, 3)
         ds_12m, hit_12m = compute_decile_spread(df, prices, 12)
         raw_df = factor_raw.get(name, pd.DataFrame())
-        top_5, bot_5 = current_deciles(df, raw_df, n_top=5, factor_name=name, universe_meta=universe)
+        top_5, bot_5 = current_deciles(df, raw_df, n_top=5, factor_name=name, names=names)
         n_obs = int((df.notna()).sum().sum())
         factor_results.append({
             "name": name,
@@ -1532,11 +1543,11 @@ def run(
     run_at = utcnow_iso()
     sources = [
         {"endpoint": "https://api.polygon.io/v3/reference/tickers", "fetched_at": run_at,
-         "context": "universe construction"},
+         "context": "common stocks listed at each month end"},
         {"endpoint": "https://api.polygon.io/v3/reference/tickers/{ticker}", "fetched_at": run_at,
-         "context": "per-name market cap for universe ranking"},
-        {"endpoint": "https://api.polygon.io/vX/reference/tickers/{ticker}/events", "fetched_at": run_at,
-         "context": "symbol changes, to keep recycled symbols out of price history"},
+         "context": "market cap at each month end, for ranking, size and value"},
+        {"endpoint": "https://api.polygon.io/v3/reference/splits", "fetched_at": run_at,
+         "context": "splits just after a month end, to correct early share counts"},
         *financials_sources(
             run_at, "quarterly book equity + net income for value and quality factors",
             statements=_FUNDAMENTALS_STATEMENTS),
@@ -1557,17 +1568,17 @@ def run(
         })
 
     survivorship_note = (
-        "Top 500 by CURRENT market cap is forward-looking biased for a backtest "
-        "(NVDA was not a top-500 name in 2021). For a true point-in-time backtest, "
-        "reconstruct the universe per period; queued as a clean PR extension."
+        f"Top {args.universe_size} by market cap reconstructed at each month end, "
+        "including companies that later delisted. A delisted name is held at its "
+        "last close, which understates the loss if it went on to fall off-exchange."
     )
 
     base_caveats = [
         f"Interface used: {interface_used}",
-        "Size, value and quality factors use point-in-time fundamentals: at "
-        "each rebalance, the most recent quarter whose 10-Q or 10-K was filed "
-        "before the rebalance date drives shares-outstanding, book_equity, "
-        "and net_income. Figures can include later restatements. Tickers without a pre-rebalance filing "
+        "Size and value use Massive's market cap for the rebalance date. Value "
+        "and quality use point-in-time fundamentals: the most recent quarter "
+        "whose 10-Q or 10-K was filed before the rebalance date drives "
+        "book_equity and net_income. Figures can include later restatements. Tickers without a pre-rebalance filing "
         "are excluded from the cross-section for that month only.",
         "IC t-stats use Newey-West HAC standard errors with lag = horizon - 1 "
         "months to correct for the overlap induced by k-month forward returns "
@@ -1588,26 +1599,18 @@ def run(
             + ". Publishing IC on the surviving slice would misrepresent "
             "the full universe."
         )
-    if universe_truncated and universe_candidates_pulled is not None:
+    gone = [k for k, sec in securities.items() if max(members) not in sec["symbols"]]
+    gone_without = sorted(k for k in gone if not fundamentals.get(k))
+    if gone_without:
         base_caveats.append(
-            f"Universe candidate pull truncated at {universe_candidates_pulled} tickers. "
-            "The real US common-stock universe may be larger; factor IC numbers "
-            "reflect only the captured slice (/v3/reference/tickers returns rows "
-            "alphabetically by symbol, so the cap maps to a ticker-letter boundary). "
-            "Re-run with a higher hard_cap or investigate the truncation."
+            f"{len(gone_without)} of {len(gone)} delisted members have no financials in "
+            f"Massive ({', '.join(gone_without[:10])}{', ...' if len(gone_without) > 10 else ''}), "
+            "so value and quality still lean towards companies that survived."
         )
-    if universe_lookup_failures:
+    if universe_stats["n_failed"]:
         base_caveats.append(
-            f"Market cap lookup failed for {universe_lookup_failures} candidates, so "
-            "they could not be ranked and large names may be missing from the "
-            "universe. Re-run to retry them."
-        )
-    if symbol_notes["unchecked"]:
-        names = symbol_notes["unchecked"]
-        base_caveats.append(
-            f"Symbol history lookup failed for {len(names)} names "
-            f"({', '.join(names[:10])}{', ...' if len(names) > 10 else ''}). If any of "
-            "them uses a recycled symbol, its prices may include another security."
+            f"{universe_stats['n_failed']} market cap lookups failed across all month "
+            "ends, so large names may be missing from some months. Re-run to retry them."
         )
 
     payload = {
@@ -1616,13 +1619,13 @@ def run(
         "mode": "table",
         "run_at": run_at,
         "universe_definition": {
-            "label": f"top {args.universe_size} by current market cap, US common stock",
-            "size": len(universe),
-            "universe_size": universe_candidates_pulled,
-            "universe_truncated": bool(universe_truncated),
-            "survivorship_mode": "biased",
+            "label": f"top {args.universe_size} by market cap each month, US common stock",
+            "size": args.universe_size,
+            "distinct_names": universe_stats["n_distinct"],
+            "delisted_names": universe_stats["n_delisted"],
+            "survivorship_mode": "clean",
             "survivorship_note": survivorship_note,
-            "symbol_changes": symbol_notes,
+            "symbol_changes": universe_stats["joined"],
         },
         "window_start": start_d.isoformat(),
         "window_end": end_d.isoformat(),

@@ -27,7 +27,8 @@ tiers:
 endpoints:
   - GET s3://flatfiles/us_stocks_sip/day_aggs_v1/{yyyy}/{mm}/{yyyy-mm-dd}.csv.gz
   - GET /v3/reference/tickers/{ticker}
-  - GET /vX/reference/tickers/{ticker}/events
+  - GET /v3/reference/tickers
+  - GET /v3/reference/splits
   - GET /stocks/financials/v1/income-statements
   - GET /stocks/financials/v1/balance-sheets
   - GET /stocks/filings/vX/index
@@ -51,11 +52,9 @@ notes: |
   REST capitalized `T`, `c`, `v`. Documented in
   massive-flat-files/SKILL.md.
 
-  Survivorship caveat: default universe is "top 500 by current
-  market cap." That's forward-looking biased for a backtest (NVDA
-  wasn't a top-500 name in 2021). For a true point-in-time backtest
-  you reconstruct the top-500 each month. The skill labels its
-  universe as `current_top500_survivorship_biased` so consumers know.
+  Universe: top N by market cap, rebuilt at each month end with the
+  `date` parameter on the reference endpoints, so it includes companies
+  that later delisted.
 
   Universe and window are reproducibility parameters in the JSON, so
   re-running this skill across regimes (2007-2009 vs 2021-2026) is a

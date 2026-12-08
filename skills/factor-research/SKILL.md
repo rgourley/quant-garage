@@ -25,7 +25,7 @@ and any internal quant team's signal review document already use.
 
 ## What you need
 
-- A universe (defaults to top 500 by current market cap)
+- A universe (defaults to top 200 by market cap, rebuilt each month)
 - A window (defaults to 2021-06-01 to today)
 - `MASSIVE_API_KEY` exported in the environment
 - Optional: `MASSIVE_S3_ACCESS_KEY` and `MASSIVE_S3_SECRET_KEY` (generated under
@@ -71,11 +71,8 @@ read the rendered tables.
 ## How it works
 
 1. **Build the universe** per [`references/universe-construction.md`](./references/universe-construction.md).
-   Default: top 500 by current market cap, filtered to names with
-   continuous daily price history across the window. The JSON labels
-   this `current_top500_survivorship_biased` so consumers know that
-   for a true point-in-time backtest you reconstruct the top-500 per
-   month.
+   Default: top 200 by market cap, rebuilt at each month end from what
+   was listed that day, including companies that later delisted.
 
 2. **Pull the daily aggregates via flat files.** One S3 day-bucket per
    trading day across the window. Files at
@@ -88,8 +85,7 @@ read the rendered tables.
 3. **Pull TTM fundamentals via REST** for the value and quality factors.
    Two calls per name, to `/stocks/financials/v1/income-statements` and
    `/stocks/financials/v1/balance-sheets`, for up to 80 quarters. Returns
-   shareholders' equity (for book value), net income (for ROE), revenue
-   and diluted shares.
+   shareholders' equity (for book value), net income (for ROE) and revenue.
 
 4. **Compute factor scores** per [`references/factor-definitions.md`](./references/factor-definitions.md).
    Momentum is 12M-1M return (skip the most recent month, the academic
@@ -153,8 +149,8 @@ rendered format here is the Claude Code default.
 - `GET /v3/reference/tickers/{ticker}`: per-name market cap (for
   universe construction), name, sector. One call per name.
 - `GET /stocks/financials/v1/income-statements` and `/stocks/financials/v1/balance-sheets`
-  (`tickers={T}&timeframe=quarterly&limit=80`): per-name net income,
-  revenue, diluted shares and shareholders' equity. Two calls per name.
+  (`cik={CIK}&timeframe=quarterly&limit=80`): per-name net income,
+  revenue and shareholders' equity. Two calls per name.
 - `GET /stocks/filings/vX/index` (`cik={CIK}&form_type.any_of=10-Q,10-K`):
   original filing dates, so a quarter is used only once public. One call
   per name.
@@ -164,12 +160,13 @@ rendered format here is the Claude Code default.
 
 ## Doesn't handle (yet)
 
-- **Point-in-time universe construction.** The default universe is
-  "current top 500 by market cap," which is forward-looking biased
-  for a backtest (NVDA wasn't a top-500 name in 2021). For a true
-  point-in-time backtest you reconstruct the top-500 each month from
-  `/v3/reference/tickers` with `date=` parameter; this is a clean PR
-  extension and is queued. The JSON labels the bias explicitly.
+- **Financials for some delisted companies.** Massive has none for names
+  such as PXD, SPLK and WBA, so they count towards momentum, low-vol and
+  size but not value or quality. The run lists them in `tier_caveats`.
+
+- **Off-exchange delisting losses.** A name that stops trading is held
+  at its last close. That is about right for a buyout, but understates
+  the loss if the stock kept falling off-exchange.
 
 - **Transaction costs.** Decile spreads are gross of trading costs.
   Real long-short implementation of a monthly-rebalanced factor sleeve

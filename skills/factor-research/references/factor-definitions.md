@@ -23,15 +23,14 @@ horizon, in most regimes).
 ## Value (inverse price-to-book)
 
 ```
-value_score = book_value_per_share / price_t
-            = (shareholders_equity / shares_outstanding) / price_t
+value_score = shareholders_equity / market_cap_t
             = 1 / (P/B)
 ```
 
 The reciprocal of P/B so higher score = cheaper. Book value pulled
 from `/stocks/financials/v1/balance-sheets` (shareholders' equity for the
-latest quarter filed before the rebalance date). Diluted shares from
-`/stocks/financials/v1/income-statements`.
+latest quarter filed before the rebalance date). Market cap from
+`/v3/reference/tickers/{ticker}` as of the rebalance date.
 
 Other reasonable value formulas: `1/(P/E)`, `EV/EBITDA` inverse,
 `FCF/EV`. P/B is the most defensible single-factor proxy in a
