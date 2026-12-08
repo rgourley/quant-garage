@@ -761,6 +761,13 @@ eighteen tools end to end; Stocks Starter ($29/month) opens thirty-eight.
 export MASSIVE_API_KEY=your_key_here
 ```
 
+Some tools also read SEC EDGAR, which asks automated clients for contact
+details. Set yours so requests are not refused:
+
+```bash
+export SEC_USER_AGENT="your name and email"
+```
+
 Three ways to use the tools. Same code, three surfaces.
 
 ### 1. Python library (Jupyter, scripts, notebooks)

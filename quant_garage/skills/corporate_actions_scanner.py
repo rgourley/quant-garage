@@ -19,9 +19,7 @@ covers forward earnings.
 """
 from __future__ import annotations
 
-import json
 import sys
-import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable
 
@@ -32,9 +30,9 @@ from .. import (
     utc_to_et,
     utcnow_iso,
 )
+from ..sec import fetch_sec_json
 
 
-SEC_HEADERS = {"User-Agent": "Rob Gourley rgourley@gmail.com"}
 
 
 # 8-K item taxonomy. Each item maps to a bucket the tool surfaces, plus
@@ -108,9 +106,7 @@ FLAVOR_KEYWORDS: dict[str, list[str]] = {
 
 
 def _fetch_sec(url: str) -> dict:
-    req = urllib.request.Request(url, headers=SEC_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    return fetch_sec_json(url)
 
 
 def _classify_items(items_str: str) -> list[str]:
