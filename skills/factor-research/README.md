@@ -36,17 +36,17 @@ research on the S&P 500 over 5 years". Tool-use LLMs consume the
 ## What you get back
 
 ```
-Factor research: top 500 mcap · 5y window (2021-06 → 2026-06) · 4 factors
+Factor research: top 500 by market cap each month, US common stock · 3y window (2023-12 → 2026-12) · 5 factors
 
 | Factor             | 1M IC | 12M IC | t-stat (1M) | 12M decile spread |
 |--------------------|------:|-------:|------------:|------------------:|
-| Momentum (12-1M)   | +0.03 |  +0.03 |        +1.2 |            -22.5% |
-| Low-Vol (1/realiz) | -0.06 |  -0.20 |        -1.6 |            -99.8% |
-| Value (1/(P/B))    | +0.02 |  +0.14 |        +0.9 |            +52.5% |
-| Quality (ROE)      | +0.05 |  +0.17 |        +3.1 |             -2.9% |
+| Momentum (12-1M)   | -0.03 |  -0.03 |        -0.6 |            -10.5% |
+| Low-Vol (1/realiz) | -0.02 |  -0.13 |        -0.3 |            -41.6% |
+| Size (-log mcap)   | -0.02 |  -0.05 |        -1.3 |             +0.1% |
+| Value (1/(P/B))    | +0.01 |  +0.09 |        +0.3 |            +10.0% |
+| Quality (ROE)      | +0.01 |  -0.00 |        +0.9 |             +1.1% |
 
-Quality is the only single factor with stat-sig IC (+3.1 t-stat).
-Low-vol is negative across every horizon (recent regime rewards risk).
+No factor has a stat-sig 1M IC in this window.
 ```
 
 Every output also ships as canonical JSON matching

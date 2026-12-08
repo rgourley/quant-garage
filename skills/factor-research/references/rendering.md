@@ -37,7 +37,7 @@ where N is the rounded year count.
 When `survivorship_mode == "biased"`, a second line:
 
 ```
-Survivorship: top 500 by CURRENT market cap (forward-looking biased; see SKILL.md)
+Survivorship: {universe_definition.survivorship_note}
 ```
 
 When `tier == "B"`, instead:

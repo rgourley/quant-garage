@@ -7,7 +7,7 @@ Compute lives in quant_garage/skills/factor_research.py.
     from quant_garage.skills.factor_research import run, render
     payload = run(universe_size=200, years=3.0)
 
-Runtime: cold 8-20 min, warm cache <2 min.
+Runtime: cold 20-40 min, warm cache about 2 min.
 """
 from __future__ import annotations
 
