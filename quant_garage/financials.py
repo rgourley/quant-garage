@@ -20,7 +20,8 @@ from bisect import bisect_right
 from datetime import date, timedelta
 from typing import Any, Iterable
 
-from .client import MassiveClient
+from .as_of import today
+from .client import FetchError, MassiveClient
 
 _ENDPOINTS = {
     "income_statement": "/stocks/financials/v1/income-statements",
@@ -58,27 +59,25 @@ _FIELDS = {
 }
 
 
-def fetch_quarterly_financials(
-    client: MassiveClient,
-    ticker: str,
-    limit: int = 8,
-    statements: Iterable[str] = ALL_STATEMENTS,
-    cik: str | None = None,
+# Longest normal wait between one quarter end and the next one's figures.
+# Rows further apart than this are a gap, or a different company. Some foreign
+# filers (BN, BIP) have one row a year, so they get longer.
+_MAX_QUARTER_GAP_DAYS = 200
+_MAX_ANNUAL_GAP_DAYS = 480
+
+
+def _days_between(earlier: str, later: str) -> int:
+    return (date.fromisoformat(later) - date.fromisoformat(earlier)).days
+
+
+def _fetch_rows(
+    client: MassiveClient, query: dict[str, str], limit: int, statements: Iterable[str],
 ) -> list[dict[str, Any]]:
-    """Return up to `limit` quarters for `ticker`, most recent first.
-
-    Pass `cik` to look up by company instead. Rows are filed under the symbol
-    in use at the time, so a ticker lookup misses quarters from before a
-    symbol change. Don't use it for every name: a reorganized company can get
-    a new CIK under the same ticker, as XOM did in 2026.
-
-    Makes one call per statement, so pass only the ones you read. Raises
-    FetchError if any call fails.
-    """
-    by_period: dict[str, dict[str, Any]] = {}
+    """Joined quarterly rows for `query`, most recent first. One per quarter and CIK."""
+    by_period: dict[tuple[str, str], dict[str, Any]] = {}
     for statement in statements:
         body, _ = client.get(_ENDPOINTS[statement], {
-            **({"cik": cik} if cik else {"tickers": ticker}),
+            **query,
             "timeframe": "quarterly",
             "limit": limit,
             "sort": "period_end.desc",
@@ -88,7 +87,7 @@ def fetch_quarterly_financials(
             if not end:
                 continue
             quarter = r.get("fiscal_quarter")
-            row = by_period.setdefault(end, {
+            row = by_period.setdefault((end, r.get("cik") or ""), {
                 "end_date": end,
                 "cik": r.get("cik"),
                 "fiscal_year": r.get("fiscal_year"),
@@ -101,7 +100,71 @@ def fetch_quarterly_financials(
                 for field, name in _FIELDS[statement].items()
                 if r.get(field) is not None
             })
-    return [by_period[end] for end in sorted(by_period, reverse=True)][:limit]
+    return [by_period[key] for key in sorted(by_period, reverse=True)]
+
+
+def fetch_quarterly_financials(
+    client: MassiveClient,
+    ticker: str,
+    limit: int = 8,
+    statements: Iterable[str] = ALL_STATEMENTS,
+    cik: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return up to `limit` quarters for the company now using `ticker`, most
+    recent first.
+
+    Massive files rows under the symbol in use at the time. A plain ticker
+    lookup therefore misses quarters from before a symbol change, and can
+    return a previous user of the symbol. When the ticker's rows are short,
+    stale or mixed, this also looks up the company's current CIK. Rows under
+    another CIK are kept only where they lead straight into the company's own,
+    as when a reorganization replaces the CIK (XOM in 2026).
+
+    Rows more than about a year older than `limit` quarters back are dropped.
+    Callers sum the newest four rows that have a figure, and a company that
+    now files once a year can have its last full quarter years ago (NBIS, 2021).
+
+    Pass `cik` to read exactly that company's rows and skip all of this.
+
+    Makes one call per statement, so pass only the ones you read. The CIK
+    lookup adds one call, plus one more per statement. Raises FetchError if
+    any call fails, except a ticker Massive no longer lists.
+    """
+    statements = tuple(statements)
+    if cik:
+        return _fetch_rows(client, {"cik": cik}, limit, statements)[:limit]
+
+    today_ = today().isoformat()
+
+    def recent(found):
+        return [r for r in found if _days_between(r["end_date"], today_) <= 92 * limit + 400]
+
+    rows = recent(_fetch_rows(client, {"tickers": ticker}, limit, statements))
+    if (len(rows) >= limit and len({r["cik"] for r in rows}) == 1
+            and _days_between(rows[0]["end_date"], today_) <= _MAX_QUARTER_GAP_DAYS):
+        return rows[:limit]
+
+    try:
+        body, _ = client.get(f"/v3/reference/tickers/{ticker}")
+    except FetchError as exc:
+        if exc.status_code == 404:
+            return rows[:limit]
+        raise
+    company = (body.get("results") or {}).get("cik")
+    if not company:
+        return rows[:limit]
+
+    out = recent(_fetch_rows(client, {"cik": company}, limit, statements))
+    others = [r for r in rows if r["cik"] != company]
+    annual = len(others) > 1 and all(
+        _days_between(b["end_date"], a["end_date"]) > 300 for a, b in zip(others, others[1:]))
+    max_gap = _MAX_ANNUAL_GAP_DAYS if annual else _MAX_QUARTER_GAP_DAYS
+    next_end = out[-1]["end_date"] if out else today_
+    for r in others:
+        if 0 < _days_between(r["end_date"], next_end) <= max_gap:
+            out.append(r)
+            next_end = r["end_date"]
+    return out[:limit]
 
 
 FILINGS_INDEX_ENDPOINT = "/stocks/filings/vX/index"
