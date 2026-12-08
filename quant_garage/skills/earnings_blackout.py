@@ -18,18 +18,15 @@ Callers:
 """
 from __future__ import annotations
 
-import json
 import sys
-import urllib.request
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
 from .. import MassiveClient, today, utcnow_iso
+from ..sec import fetch_sec_json
 from ..timezones import utc_to_et
 
 
-# SEC EDGAR is NOT a Massive endpoint. Personal User-Agent per SEC fair-use policy.
-SEC_HEADERS = {"User-Agent": "Rob Gourley rgourley@gmail.com"}
 SEC_TICKER_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 
 # 8-K items accepted as earnings-class signals. 2.02 is the standard
@@ -70,9 +67,7 @@ class _Sources:
 # -------- HTTP helpers --------
 
 def _fetch_sec(url: str) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=SEC_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    return fetch_sec_json(url)
 
 
 def _paginate(client: MassiveClient, path: str, params: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], str]:

@@ -18,8 +18,6 @@ from __future__ import annotations
 import json
 import math
 import sys
-import urllib.error
-import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Iterable
@@ -31,11 +29,9 @@ from .. import (
     is_significant,
     base_rate,
 )
+from ..sec import fetch_sec_json
 from ..timezones import utc_to_et
 
-# SEC EDGAR is NOT a Massive endpoint, so it stays on raw urllib with the
-# personal User-Agent required by SEC's fair-use policy.
-SEC_HEADERS = {"User-Agent": "Rob Gourley rgourley@gmail.com"}
 TODAY = today()
 
 client = MassiveClient()
@@ -55,9 +51,7 @@ def fetch_all(path: str, params: dict[str, Any] | None = None) -> tuple[list[dic
 
 
 def fetch_sec(url: str) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=SEC_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    return fetch_sec_json(url)
 
 
 # -------- Provenance tracking --------

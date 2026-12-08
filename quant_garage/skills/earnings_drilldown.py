@@ -16,10 +16,8 @@ history reactions, peer reaction cohort, and options straddle mispricing.
 """
 from __future__ import annotations
 
-import json
 import math
 import sys
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from typing import Iterable
@@ -30,10 +28,9 @@ from .. import (
     utcnow_iso,
     is_significant,
 )
+from ..sec import fetch_sec_json
 from ..timezones import utc_to_et
 
-# SEC EDGAR is NOT a Massive endpoint. Personal User-Agent per SEC fair-use policy.
-SEC_HEADERS = {"User-Agent": "Rob Gourley rgourley@gmail.com"}
 TODAY = today()
 
 from ..peer_catalog import PEER_OVERRIDES  # Q1: shared curated catalog
@@ -42,9 +39,7 @@ client = MassiveClient()
 
 
 def fetch_sec(url):
-    req = urllib.request.Request(url, headers=SEC_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    return fetch_sec_json(url)
 
 
 def paginate_all(path, params=None):

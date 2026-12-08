@@ -39,6 +39,13 @@
       "description": "Optional. Generate under Flat Files in the Massive dashboard. Used only by backtest-data-prep.",
       "sensitive": true,
       "required": false
+    },
+    "sec_user_agent": {
+      "type": "string",
+      "title": "SEC EDGAR contact",
+      "description": "Optional. Your name and email, sent to sec.gov with EDGAR requests as its fair-use policy asks.",
+      "sensitive": false,
+      "required": false
     }
   },
   "privacyPolicyUrl": "https://github.com/rgourley/quant-garage/blob/main/PRIVACY.md"
