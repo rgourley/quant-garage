@@ -27,6 +27,7 @@ tiers:
 endpoints:
   - GET s3://flatfiles/us_stocks_sip/day_aggs_v1/{yyyy}/{mm}/{yyyy-mm-dd}.csv.gz
   - GET /v3/reference/tickers/{ticker}
+  - GET /vX/reference/tickers/{ticker}/events
   - GET /stocks/financials/v1/income-statements
   - GET /stocks/financials/v1/balance-sheets
   - GET /stocks/filings/vX/index

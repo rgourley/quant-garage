@@ -63,8 +63,14 @@ def fetch_quarterly_financials(
     ticker: str,
     limit: int = 8,
     statements: Iterable[str] = ALL_STATEMENTS,
+    cik: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return up to `limit` quarters for `ticker`, most recent first.
+
+    Pass `cik` to look up by company instead. Rows are filed under the symbol
+    in use at the time, so a ticker lookup misses quarters from before a
+    symbol change. Don't use it for every name: a reorganized company can get
+    a new CIK under the same ticker, as XOM did in 2026.
 
     Makes one call per statement, so pass only the ones you read. Raises
     FetchError if any call fails.
@@ -72,7 +78,7 @@ def fetch_quarterly_financials(
     by_period: dict[str, dict[str, Any]] = {}
     for statement in statements:
         body, _ = client.get(_ENDPOINTS[statement], {
-            "tickers": ticker,
+            **({"cik": cik} if cik else {"tickers": ticker}),
             "timeframe": "quarterly",
             "limit": limit,
             "sort": "period_end.desc",
