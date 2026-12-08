@@ -16,6 +16,8 @@ Two v1 behaviors matter to callers:
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from datetime import date, timedelta
 from typing import Any, Iterable
 
 from .client import MassiveClient
@@ -82,6 +84,7 @@ def fetch_quarterly_financials(
             quarter = r.get("fiscal_quarter")
             row = by_period.setdefault(end, {
                 "end_date": end,
+                "cik": r.get("cik"),
                 "fiscal_year": r.get("fiscal_year"),
                 "fiscal_period": f"Q{quarter}" if quarter else None,
                 "timeframe": "quarterly",
@@ -93,6 +96,44 @@ def fetch_quarterly_financials(
                 if r.get(field) is not None
             })
     return [by_period[end] for end in sorted(by_period, reverse=True)][:limit]
+
+
+FILINGS_INDEX_ENDPOINT = "/stocks/filings/vX/index"
+
+# 10-Ks are due within 90 days of period end for the smallest filers. A first
+# filing later than MAX_FILING_LAG_DAYS is more likely the next quarter's.
+_FALLBACK_LAG_DAYS = 90
+_MAX_FILING_LAG_DAYS = 120
+
+
+def fetch_original_filing_dates(client: MassiveClient, cik: str) -> list[str]:
+    """Dates of every original 10-Q and 10-K for `cik`, oldest first.
+
+    Looks up by CIK because the index files each company under one ticker,
+    which may not be the common stock (JPMorgan is under AMJB).
+    """
+    body, _ = client.get(FILINGS_INDEX_ENDPOINT, {
+        "cik": cik,
+        "form_type.any_of": "10-Q,10-K",
+        "limit": 1000,
+        "sort": "filing_date.desc",
+    })
+    return sorted(r["filing_date"] for r in body.get("results") or [] if r.get("filing_date"))
+
+
+def public_date(period_end: str, filing_dates: list[str]) -> str:
+    """Date a quarter's figures were first filed.
+
+    The first 10-Q or 10-K after `period_end`. If there is none within
+    120 days, assumes 90 days after period end.
+    """
+    end = date.fromisoformat(period_end)
+    i = bisect_right(filing_dates, period_end)
+    if i < len(filing_dates):
+        filed = filing_dates[i]
+        if (date.fromisoformat(filed) - end).days <= _MAX_FILING_LAG_DAYS:
+            return filed
+    return (end + timedelta(days=_FALLBACK_LAG_DAYS)).isoformat()
 
 
 def financials_sources(
