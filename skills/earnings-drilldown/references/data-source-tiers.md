@@ -47,7 +47,7 @@ Massive Stocks endpoints with the free SEC EDGAR submissions API.
   Acceptance time is the press release time within minutes, not a
   24-48hr lag like a 10-Q would be.
 - `/v3/reference/tickers/{ticker}` for `cik` (needed to query EDGAR).
-- `/vX/reference/financials` for EPS and revenue actuals.
+- `/stocks/financials/v1/income-statements` for EPS actuals.
 - `/v3/snapshot/options/{ticker}` for implied move (full mode only).
 - `/v2/aggs/ticker/{ticker}/range/...` for realized moves, PEAD, reactions.
 
@@ -74,8 +74,8 @@ months, which is literally when the AMC press release crosses the wire.
   / 3 negative" instead of "beats: 7/8."
 - **No surprise size.** Can't tell users "Q1 2025 was a +8.9% beat."
   Can only say "Q1 2025 reaction was +6.3%."
-- **EPS actuals are GAAP, not adjusted.** Massive's `/vX/reference/financials`
-  returns GAAP EPS from the 10-Q/10-K. Tier A's Benzinga returns the
+- **EPS actuals are GAAP, not adjusted.** Massive's income statements
+  endpoint returns GAAP EPS from the 10-Q/10-K. Tier A's Benzinga returns the
   non-GAAP adjusted number that management and analysts focus on. For
   names with frequent one-time charges these diverge meaningfully.
   Example: AAPL Q4 2024 reports as $0.97 GAAP (Tier B) and $1.64
@@ -83,19 +83,12 @@ months, which is literally when the AMC press release crosses the wire.
   the $10B EU State Aid tax charge. Neither is wrong, but a user
   comparing the two side-by-side will assume one is broken. Flag this
   in the rendered note when Tier B is active.
-- **Q4 has no quarterly record in `/vX/reference/financials`.** It's
-  reported as the `annual` 10-K. To get Q4 EPS: back-calculate
-  `Q4 = annual - (Q1 + Q2 + Q3)`. Every annual-reporting US filer
-  hits this; document it in the financials helper.
-- **Financials `filing_date` is the 10-Q date, NOT the 8-K date.** The
-  10-Q is typically filed 1-2 days after the earnings 8-K. When matching
-  financials records to 8-K filings, allow a window rather than equality.
-  The default window is `0 ≤ gap_days ≤ 3`, which works for AAPL and most
-  large-cap regular reporters. NVDA's CY-Q3 2024 10-Q was filed >3 days
-  after the 8-K, so a tight window drops that record. Treat the window
-  as a tunable constant `FINANCIALS_MATCH_WINDOW_DAYS` (default 3, widen
-  to 7 for less-disciplined reporters). When a match fails, the print
-  still appears in output with `eps_actual: null`, not dropped.
+- **Financials `filing_date` is not the original filing date.** It's the
+  latest filing that included the quarter, so a year-ago quarter carries
+  this year's 10-Q date. Match by period end instead: each quarter goes to
+  the last item 2.02 8-K filed within `MAX_REPORTING_LAG_DAYS` (90) of its
+  end. When a match fails, the print still appears in output with
+  `eps_actual: null`, not dropped.
 - **Reaction-sign bucketing has bias.** When markets misjudge a print
   (beat sold off on guidance, miss rallied on cost cuts), reaction-sign
   bucketing puts those in the "wrong" PEAD bucket. The classical

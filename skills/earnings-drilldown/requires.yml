@@ -41,12 +41,16 @@ modes:
 endpoints:
   - GET /benzinga/v1/earnings (Tier A only)
   - GET /v1/reference/sec/filings (Tier B fallback for print date)
-  - GET /vX/reference/financials (Tier B for EPS actuals)
+  - GET /stocks/financials/v1/income-statements (Tier B for EPS actuals)
   - GET /v2/aggs/ticker/{ticker}/range/{multiplier}/{timespan}/{from}/{to}
   - GET /v2/aggs/ticker/SPY/range/{multiplier}/{timespan}/{from}/{to}
   - GET /v3/snapshot/options/{ticker} (full mode only)
   - GET /v3/reference/tickers/{ticker}
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them the skill still runs, with null EPS actuals.
+
   Tier A is Benzinga-powered (full fidelity beat/miss). Tier B falls
   back to SEC 8-K + Massive financials for stocks-only keys, swapping
   beat/miss bucketing for reaction-sign bucketing. Mode (lite vs full)

@@ -3,7 +3,7 @@ earnings-drilldown as an importable library function.
 
 Tier B implementation (Stocks Starter + SEC EDGAR):
 - Print dates come from SEC EDGAR 8-K filings filtered to item 2.02.
-- EPS actuals from Massive /vX/reference/financials.
+- EPS actuals from Massive quarterly income statements.
 - No consensus EPS → PEAD bucketed by reaction sign, not surprise sign.
 
 Full-fidelity Tier A path (Benzinga consensus + surprise buckets) is a
@@ -25,6 +25,7 @@ from collections import defaultdict
 from typing import Iterable
 
 from .. import (
+    FetchError,
     MassiveClient,
     today,
     utcnow_iso,
@@ -36,9 +37,14 @@ from ..timezones import utc_to_et
 SEC_HEADERS = {"User-Agent": "Rob Gourley rgourley@gmail.com"}
 TODAY = today()
 
+from ..financials import fetch_quarterly_financials, financials_sources
 from ..peer_catalog import PEER_OVERRIDES  # Q1: shared curated catalog
 
 client = MassiveClient()
+
+# Longest gap from quarter end to its earnings release. 10-Ks are due within
+# 90 days for the smallest filers.
+MAX_REPORTING_LAG_DAYS = 90
 
 
 def fetch_sec(url):
@@ -155,89 +161,45 @@ def run(
     earnings_8ks.sort(key=lambda x: x["acceptance_dt"])
     earnings_8ks = earnings_8ks[-8:]
 
-    # 3. EPS actuals from Massive /vX/reference/financials
-    # Pull both quarterly and annual: Q4 is reported as the 10-K annual filing
-    # (no quarterly Q4 record exists). For annual records we back out Q4 EPS as
-    # annual_eps - sum(Q1+Q2+Q3) of the same fiscal year.
+    # 3. EPS actuals from Massive income statements
     print("Fetching financials for EPS actuals...", file=sys.stderr)
-    fin_results, financials_fetched_at = paginate_all(
-        "/vX/reference/financials",
-        {"ticker": TICKER, "limit": 40, "order": "desc", "sort": "filing_date"},
-    )
+    try:
+        fin_rows = fetch_quarterly_financials(
+            client, TICKER, limit=16, statements=("income_statement",))
+    except FetchError as exc:
+        # Print dates and reactions don't need EPS, so carry on without it.
+        print(f"  WARN: no EPS actuals for {TICKER}: {exc}", file=sys.stderr)
+        fin_rows = []
+    financials_fetched_at = utcnow_iso()
 
-    # Normalize financials records. The financials `filing_date` is the 10-Q
-    # filing date, which is typically 1-2 calendar days AFTER the 8-K item 2.02
-    # release for the same quarter. Match each 8-K to the financials record whose
-    # filing_date is in [8K_filing_date, 8K_filing_date + 3 days].
-    fin_records = []
-    for f in fin_results:
-        fd = f.get("filing_date")
-        if not fd:
+    # Match each quarter to its 8-K by period end. Filing dates can't be used:
+    # v1 reports the latest filing that restated the quarter. When several
+    # item 2.02 8-Ks follow one quarter (preliminary numbers, then the full
+    # release), the last one is the print.
+    fin_by_8k = {}
+    for row in fin_rows:
+        end = datetime.fromisoformat(row["end_date"]).date()
+        releases = [
+            f8k for f8k in earnings_8ks
+            if 0 < (datetime.fromisoformat(f8k["filing_date"]).date() - end).days
+            <= MAX_REPORTING_LAG_DAYS
+        ]
+        if not releases:
             continue
-        fin = (f.get("financials") or {}).get("income_statement") or {}
-        eps_obj = fin.get("diluted_earnings_per_share") or fin.get("basic_earnings_per_share")
-        eps_val = eps_obj.get("value") if eps_obj else None
-        fin_records.append({
-            "filing_date": fd,
-            "fiscal_period": f.get("fiscal_period"),
-            "fiscal_year": f.get("fiscal_year"),
-            "end_date": f.get("end_date"),
-            "eps_actual": eps_val,
-            "timeframe": f.get("timeframe"),
-        })
-
-    # Index quarterly records by (fiscal_year, fiscal_period) for Q4 backout
-    quarterly_by_fy_period = {}
-    for fr in fin_records:
-        if fr["timeframe"] == "quarterly":
-            quarterly_by_fy_period[(fr["fiscal_year"], fr["fiscal_period"])] = fr
-
-
-    def match_financials(eight_k_filing_date):
-        """Pick the financials record filed within 0-3 days after the 8-K.
-        For annual records (Q4), back out Q4 EPS as FY - (Q1+Q2+Q3).
-        """
-        from datetime import date as _date
-        target = _date.fromisoformat(eight_k_filing_date)
-        best = None
-        best_gap = None
-        for fr in fin_records:
-            fr_d = _date.fromisoformat(fr["filing_date"])
-            gap = (fr_d - target).days
-            if 0 <= gap <= 3 and (best_gap is None or gap < best_gap):
-                best = fr
-                best_gap = gap
-        if not best:
-            return None
-        if best["timeframe"] == "annual":
-            # Back out Q4 EPS
-            fy = best["fiscal_year"]
-            try:
-                fy_int = int(str(fy))
-            except (TypeError, ValueError):
-                fy_int = fy
-            q1 = quarterly_by_fy_period.get((fy_int, "Q1")) or quarterly_by_fy_period.get((fy, "Q1"))
-            q2 = quarterly_by_fy_period.get((fy_int, "Q2")) or quarterly_by_fy_period.get((fy, "Q2"))
-            q3 = quarterly_by_fy_period.get((fy_int, "Q3")) or quarterly_by_fy_period.get((fy, "Q3"))
-            q4_eps = None
-            if (best["eps_actual"] is not None and q1 and q2 and q3
-                    and all(q["eps_actual"] is not None for q in (q1, q2, q3))):
-                q4_eps = best["eps_actual"] - (q1["eps_actual"] + q2["eps_actual"] + q3["eps_actual"])
-            return {
-                **best,
-                "fiscal_period": "Q4",
-                "eps_actual": q4_eps,
-                "eps_method": "Q4 = FY - (Q1+Q2+Q3)" if q4_eps is not None else None,
-            }
-        return best
-
+        inc = row["financials"].get("income_statement") or {}
+        eps = inc.get("diluted_earnings_per_share") or inc.get("basic_earnings_per_share")
+        fin_by_8k[releases[-1]["accession"]] = {
+            "fiscal_period": row["fiscal_period"],
+            "fiscal_year": row["fiscal_year"],
+            "eps_actual": eps["value"] if eps else None,
+        }
 
     # 4. Build prints from EDGAR 8-Ks, attach EPS from financials
     prints = []
     for f8k in earnings_8ks:
         fd = f8k["filing_date"]
         acc_dt_str = f8k["acceptance_dt"]
-        fin_match = match_financials(fd)
+        fin_match = fin_by_8k.get(f8k["accession"])
         fiscal_period = (
             f"{fin_match['fiscal_period']} {fin_match['fiscal_year']}"
             if fin_match else f"Print {fd}"
@@ -695,11 +657,9 @@ def run(
                 "context": "8-K item 2.02 filings → print dates (free, public)",
                 "fetched_at": sec_fetched_at,
             },
-            {
-                "endpoint": f"https://api.polygon.io/vX/reference/financials?ticker={TICKER}",
-                "context": "EPS actuals matched by filing_date",
-                "fetched_at": financials_fetched_at,
-            },
+            *financials_sources(
+                financials_fetched_at, "EPS actuals matched to 8-Ks by period end",
+                statements=("income_statement",)),
             {
                 "endpoint": f"https://api.polygon.io/v2/aggs/ticker/{TICKER}/range/1/day/...",
                 "context": "daily closes for realized moves and PEAD",

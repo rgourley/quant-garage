@@ -124,10 +124,10 @@ Tier B (Stocks-only fallback):
 - `GET /v1/reference/sec/filings?ticker={ticker}&form_type=8-K&limit=20`:
   8-K filings (filter client-side for items containing "2.02" to isolate
   earnings filings). Acceptance date used as print date proxy.
-- `GET /vX/reference/financials?ticker={ticker}&limit=8`: EPS and revenue
-  actuals only (no consensus). Do NOT use the `filing_date` from this
-  endpoint as the print date: it's the 10-Q filing date, weeks after
-  the press release.
+- `GET /stocks/financials/v1/income-statements?tickers={ticker}&timeframe=quarterly`:
+  EPS actuals only (no consensus). Do NOT use the `filing_date` from this
+  endpoint as the print date: it's the latest filing that restated the
+  quarter, often a year after the press release.
 
 Both tiers:
 - `GET /v2/aggs/ticker/{ticker}/range/...`: historical price aggregates

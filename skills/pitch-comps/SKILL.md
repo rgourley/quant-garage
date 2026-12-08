@@ -123,8 +123,10 @@ rendered table.
   price for each name. Cheap; falls back through the 4-step
   `lastTrade.p → min.c → day.c → prevDay.c` waterfall per the API
   patterns foundation.
-- `GET /vX/reference/financials?ticker={ticker}&timeframe=quarterly&limit=8&order=desc`:
-  eight quarters of financials per name. TTM revenue = sum of the most
+- `GET /stocks/financials/v1/income-statements`, `/stocks/financials/v1/balance-sheets` and
+  `/stocks/financials/v1/cash-flow-statements`
+  (`tickers={ticker}&timeframe=quarterly&limit=12&sort=period_end.desc`):
+  twelve quarters of financials per name. TTM revenue = sum of the most
   recent 4 with revenue data, prior TTM = sum of quarters 5-8 for the
   growth calculation. Operating income, D&A, net income, diluted EPS.
   Balance sheet for long-term debt.

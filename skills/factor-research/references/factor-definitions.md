@@ -29,9 +29,9 @@ value_score = book_value_per_share / price_t
 ```
 
 The reciprocal of P/B so higher score = cheaper. Book value pulled
-from `/vX/reference/financials?timeframe=annual&limit=2` (latest
-annual filing's shareholders' equity). Shares outstanding from
-`/v3/reference/tickers/{T}`.
+from `/stocks/financials/v1/balance-sheets` (shareholders' equity for the
+latest quarter ended by the rebalance date). Diluted shares from
+`/stocks/financials/v1/income-statements`.
 
 Other reasonable value formulas: `1/(P/E)`, `EV/EBITDA` inverse,
 `FCF/EV`. P/B is the most defensible single-factor proxy in a

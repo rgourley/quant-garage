@@ -11,9 +11,13 @@ realtime: no
 tick_history: no
 endpoints:
   - GET /v2/aggs/ticker/{ticker}/range/1/day/{from}/{to}
-  - GET /vX/reference/financials
+  - GET /stocks/financials/v1/income-statements
   - GET https://data.sec.gov/submissions/CIK{cik}.json
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them the drilldowns still run, with null EPS actuals.
+
   Composite. Chains earnings-blackout (watchlist scan), earnings-
   drilldown (per imminent print), and technical-briefing (per print).
 

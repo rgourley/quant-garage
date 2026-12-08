@@ -158,8 +158,10 @@ output are byte-identical to the pre-MC release.
   price for the subject and each peer. Cheap; falls back through the
   `lastTrade → day.c → prevDay.c → fmv` waterfall per the API patterns
   foundation.
-- `GET /vX/reference/financials?ticker={ticker}&timeframe=quarterly&limit=8&order=desc`:
-  eight quarters of financials per name. Subject reuses these for TTM
+- `GET /stocks/financials/v1/income-statements`, `/stocks/financials/v1/balance-sheets` and
+  `/stocks/financials/v1/cash-flow-statements`
+  (`tickers={ticker}&timeframe=quarterly&limit=12&sort=period_end.desc`):
+  twelve quarters of financials per name. Subject reuses these for TTM
   revenue, operating income, EBITDA margin baseline, balance-sheet
   long-term debt. Peers feed the cohort distributions.
 - Optional: `GET /v2/aggs/ticker/{ticker}/range/...` for the peer-set

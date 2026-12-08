@@ -27,9 +27,14 @@ tiers:
 endpoints:
   - GET s3://flatfiles/us_stocks_sip/day_aggs_v1/{yyyy}/{mm}/{yyyy-mm-dd}.csv.gz
   - GET /v3/reference/tickers/{ticker}
-  - GET /vX/reference/financials
+  - GET /stocks/financials/v1/income-statements
+  - GET /stocks/financials/v1/balance-sheets
   - GET /v3/snapshot/locale/us/markets/stocks/tickers
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them the value and quality factors are empty.
+
   First skill in the suite to exercise the flat-files foundation. The
   universe-wide daily-aggregate pull (top 500 names x 5 years) is
   ~80,000 ticker-days. Via REST that's 80k+ calls; via flat-files

@@ -86,10 +86,10 @@ read the rendered tables.
    Parallelized 16 workers; rate-limit-free.
 
 3. **Pull TTM fundamentals via REST** for the value and quality factors.
-   One call per name to `/vX/reference/financials?ticker={T}&timeframe=annual&limit=2`.
-   Returns shareholders' equity (for book value), net income (for ROE),
-   and gross profit / revenue / total assets (for gross profitability
-   and leverage).
+   Two calls per name, to `/stocks/financials/v1/income-statements` and
+   `/stocks/financials/v1/balance-sheets`, for up to 80 quarters. Returns
+   shareholders' equity (for book value), net income (for ROE), revenue
+   and diluted shares.
 
 4. **Compute factor scores** per [`references/factor-definitions.md`](./references/factor-definitions.md).
    Momentum is 12M-1M return (skip the most recent month, the academic
@@ -152,10 +152,9 @@ rendered format here is the Claude Code default.
   workers.
 - `GET /v3/reference/tickers/{ticker}`: per-name market cap (for
   universe construction), name, sector. One call per name.
-- `GET /vX/reference/financials?ticker={T}&timeframe=annual&limit=2`:
-  per-name shareholders' equity, net income, gross profit, revenue,
-  total assets. Two annuals so book value uses the latest filed
-  fiscal year. One call per name.
+- `GET /stocks/financials/v1/income-statements` and `/stocks/financials/v1/balance-sheets`
+  (`tickers={T}&timeframe=quarterly&limit=80`): per-name net income,
+  revenue, diluted shares and shareholders' equity. Two calls per name.
 - `GET /v3/snapshot/locale/us/markets/stocks/tickers`: optional, used
   to enrich the current decile membership block with company names if
   not already in the ticker details cache.
