@@ -277,12 +277,82 @@ def _build_factor_universe(target_size):
 # ----- Daily price panel -----
 
 
+def fetch_symbol_events(tickers):
+    """Return dict[ticker] -> [(date, symbol), ...], newest first.
+
+    Each entry is a date the company started using a symbol. The value is
+    None when the lookup failed, and [] when Massive has no record.
+    """
+    def get_one(tk):
+        try:
+            body, _ = client.get(f"/vX/reference/tickers/{tk}/events", {"types": "ticker_change"})
+        except FetchError as e:
+            return tk, [] if e.status_code == 404 else None
+        events = (body.get("results") or {}).get("events") or []
+        pairs = [(e["date"], (e.get("ticker_change") or {}).get("ticker")) for e in events]
+        return tk, sorted(pairs, key=lambda x: x[0], reverse=True)
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return dict(pool.map(get_one, tickers))
+
+
+def _company_prices(raw, ticker, events):
+    """Return (prices, former_symbols, trimmed) for the company now using `ticker`.
+
+    Daily bars are keyed by symbol, so a reused symbol mixes two securities
+    (SPCX was a fund before SpaceX listed). Drop bars from before the company
+    took the symbol, and carry on with its former symbol when there is one.
+
+    The event feed also has entries where the symbol stayed put, such as XOM on
+    2026-07-02, so an event only counts if the bars agree: either the symbol
+    was not trading the session before, or the former symbol stopped that day.
+    """
+    prices = raw[ticker].copy()
+    symbol, former, trimmed = ticker, [], False
+
+    def traded(sym, i):
+        return sym in raw.columns and pd.notna(raw[sym].iloc[i])
+
+    for n, (event_date, event_symbol) in enumerate(events):
+        if event_symbol != symbol:
+            continue
+        i = raw.index.searchsorted(pd.Timestamp(event_date))
+        if i == 0:
+            break
+        if i == len(raw):
+            continue
+        prev = events[n + 1][1] if n + 1 < len(events) else None
+        handover = prev != symbol and traded(prev, i - 1) and not traded(prev, i)
+        if traded(symbol, i - 1) and not handover:
+            continue
+        trimmed = trimmed or bool(prices.iloc[:i].notna().any())
+        prices.iloc[:i] = np.nan
+        if not handover or not prices.notna().any():
+            break
+        # A later split adjusts only the new symbol's bars. Don't join across that.
+        ratio = prices.loc[prices.first_valid_index()] / raw[prev].iloc[i - 1]
+        if not 0.7 < ratio < 1.43:
+            break
+        prices.iloc[:i] = raw[prev].iloc[:i]
+        symbol = prev
+        former.append(prev)
+    return prices, former, trimmed
+
+
 def build_price_panel(universe, start, end, s3=None):
-    """Pull daily aggregates for window, return pivoted DataFrame (date x ticker)
-    of close prices for universe tickers only."""
-    tickers = set(t["ticker"] for t in universe)
+    """Pull daily aggregates for window. Returns (pivot, symbol_notes).
+
+    pivot is a DataFrame (date x ticker) of close prices for universe tickers
+    only, following each company across symbol changes. symbol_notes has
+    `joined` (ticker -> former symbols used), `trimmed` (tickers whose bars
+    from another security were dropped) and `unchecked` (lookup failed)."""
+    own_tickers = [t["ticker"] for t in universe]
+    symbol_events = fetch_symbol_events(own_tickers)
+    tickers = set(own_tickers)
+    for events in symbol_events.values():
+        tickers.update(sym for _, sym in events or [] if sym)
     days = trading_days(start, end)
-    print(f"Pulling {len(days)} day-buckets for {len(tickers)} tickers...", file=sys.stderr)
+    print(f"Pulling {len(days)} day-buckets for {len(own_tickers)} tickers...", file=sys.stderr)
 
     use_flat = s3 is not None
 
@@ -296,7 +366,7 @@ def build_price_panel(universe, start, end, s3=None):
             df = fetch_day_rest(d)
         if df is None:
             return None
-        # Filter to universe tickers only (massive bandwidth saver)
+        # Filter to universe tickers and their former symbols (massive bandwidth saver)
         return df[df["ticker"].isin(tickers)][["ticker", "c", "date"]]
 
     frames = []
@@ -315,9 +385,23 @@ def build_price_panel(universe, start, end, s3=None):
     panel = pd.concat(frames, ignore_index=True)
     panel["date"] = pd.to_datetime(panel["date"])
     pivot = panel.pivot_table(index="date", columns="ticker", values="c", aggfunc="last")
-    pivot = pivot.sort_index()
+    raw = pivot.sort_index()
+
+    notes = {"joined": {}, "trimmed": [],
+             "unchecked": sorted(tk for tk, ev in symbol_events.items() if ev is None)}
+    columns = {}
+    for tk in sorted(set(own_tickers) & set(raw.columns)):
+        columns[tk], former, trimmed = _company_prices(raw, tk, symbol_events[tk] or [])
+        if former:
+            notes["joined"][tk] = former
+        if trimmed:
+            notes["trimmed"].append(tk)
+    pivot = pd.DataFrame(columns)
     print(f"  panel shape: {pivot.shape} (days x tickers)", file=sys.stderr)
-    return pivot
+    print(f"  Symbol changes: joined {notes['joined']}, trimmed {notes['trimmed']}", file=sys.stderr)
+    if notes["unchecked"]:
+        print(f"  WARN: symbol history lookup failed for {len(notes['unchecked'])} names", file=sys.stderr)
+    return pivot, notes
 
 
 # ----- Fundamentals (value + quality) -----
@@ -427,7 +511,7 @@ def _align_share_units(filings, listed_shares):
             f["shares"] *= ratio
 
 
-def fetch_fundamentals(universe):
+def fetch_fundamentals(universe, renamed=()):
     """Pull up to ~5 years of quarterly filings per ticker for point-in-time use.
 
     C2/C4: prior implementation pulled a single most-recent annual filing per
@@ -451,14 +535,17 @@ def fetch_fundamentals(universe):
         revenue: float or None  (via _REVENUE_FIELDS fallback chain)
         revenue_source: str or None
 
+    `renamed` holds tickers that changed symbol in the window. Their older
+    quarters are filed under the former symbol, so they are looked up by CIK.
+
     Cache is keyed by ticker, and only names without cached filings are
     fetched, so it can be shared across universes. Bump the filename when the schema changes
     so a stale single-annual cache from a prior run isn't reused.
     """
     print(f"Pulling point-in-time fundamentals for {len(universe)} names...", file=sys.stderr)
-    # v4 cache file: v3 has no public_date and unaligned share units. Don't
-    # reuse it.
-    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v4.json")
+    # v5 cache file: v3 has no public_date and unaligned share units, and v4
+    # misses quarters filed under a former symbol. Don't reuse them.
+    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v5.json")
     cached = {}
     if os.path.exists(cache_path):
         with open(cache_path) as f:
@@ -475,6 +562,9 @@ def fetch_fundamentals(universe):
             rows = fetch_quarterly_financials(
                 client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS)
             cik = next((r["cik"] for r in rows if r.get("cik")), None)
+            if cik and tk in renamed:
+                rows = fetch_quarterly_financials(
+                    client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS, cik=cik)
             filing_dates = fetch_original_filing_dates(client, cik) if cik else []
             filings = []
             for r in rows:
@@ -1305,7 +1395,7 @@ def run(
     print(f"Universe: {len(universe)} names", file=sys.stderr)
 
     # Price panel
-    prices = build_price_panel(universe, start_d, end_d, s3=s3)
+    prices, symbol_notes = build_price_panel(universe, start_d, end_d, s3=s3)
 
     # Filter to names with continuous-ish trading history (>=80% of days)
     coverage = prices.notna().mean()
@@ -1316,7 +1406,7 @@ def run(
     print(f"Continuous-trading filter dropped {dropped}; kept {len(universe)}", file=sys.stderr)
 
     # Fundamentals
-    fundamentals = fetch_fundamentals(universe)
+    fundamentals = fetch_fundamentals(universe, renamed=symbol_notes["joined"])
     n_with_fund = sum(1 for v in fundamentals.values() if v is not None)
     print(f"Fundamentals coverage: {n_with_fund}/{len(universe)}", file=sys.stderr)
 
@@ -1445,6 +1535,8 @@ def run(
          "context": "universe construction"},
         {"endpoint": "https://api.polygon.io/v3/reference/tickers/{ticker}", "fetched_at": run_at,
          "context": "per-name market cap for universe ranking"},
+        {"endpoint": "https://api.polygon.io/vX/reference/tickers/{ticker}/events", "fetched_at": run_at,
+         "context": "symbol changes, to keep recycled symbols out of price history"},
         *financials_sources(
             run_at, "quarterly book equity + net income for value and quality factors",
             statements=_FUNDAMENTALS_STATEMENTS),
@@ -1510,6 +1602,13 @@ def run(
             "they could not be ranked and large names may be missing from the "
             "universe. Re-run to retry them."
         )
+    if symbol_notes["unchecked"]:
+        names = symbol_notes["unchecked"]
+        base_caveats.append(
+            f"Symbol history lookup failed for {len(names)} names "
+            f"({', '.join(names[:10])}{', ...' if len(names) > 10 else ''}). If any of "
+            "them uses a recycled symbol, its prices may include another security."
+        )
 
     payload = {
         "tier": "A",
@@ -1523,6 +1622,7 @@ def run(
             "universe_truncated": bool(universe_truncated),
             "survivorship_mode": "biased",
             "survivorship_note": survivorship_note,
+            "symbol_changes": symbol_notes,
         },
         "window_start": start_d.isoformat(),
         "window_end": end_d.isoformat(),

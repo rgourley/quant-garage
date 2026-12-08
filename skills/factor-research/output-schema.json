@@ -57,6 +57,15 @@
         "survivorship_note": {
           "type": "string",
           "description": "Human-readable explanation of the survivorship treatment"
+        },
+        "symbol_changes": {
+          "type": "object",
+          "description": "How symbol changes in the window were handled. joined = ticker to former symbols whose prices were used. trimmed = tickers with another security's prices removed. unchecked = tickers whose symbol history lookup failed.",
+          "properties": {
+            "joined": { "type": "object" },
+            "trimmed": { "type": "array", "items": { "type": "string" } },
+            "unchecked": { "type": "array", "items": { "type": "string" } }
+          }
         }
       }
     },
