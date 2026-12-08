@@ -208,9 +208,10 @@ pitch-comps). Match this format.
 - `GET /v2/aggs/grouped/locale/us/market/stocks/{date}`: one call per
   date returns OHLCV for all ~12,000 active US stocks. Used to compute
   momentum efficiently (two calls: today and N days ago).
-- `GET /vX/reference/financials?ticker={ticker}&timeframe=quarterly`:
+- `GET /stocks/financials/v1/cash-flow-statements?tickers={ticker}&timeframe=quarterly`:
   per-name TTM operating cash flow for the cash-flow yield factor.
-  Free Basic includes this endpoint.
+  Needs Stocks Advanced or the Financials & Ratios add-on; the factor is
+  null without it.
 - `GET /v3/reference/options/contracts?underlying_ticker={ticker}`:
   per-name options ADV, when Options Developer is available. Optional
   factor; skipped on Stocks-only plans.

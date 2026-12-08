@@ -24,24 +24,15 @@ react and what bankers actually pitch.
 ### Fetching the quarters
 
 ```
-GET /vX/reference/financials?ticker={tk}&timeframe=quarterly&limit=8&order=desc
+GET /stocks/financials/v1/income-statements?tickers={tk}&timeframe=quarterly&limit=12&sort=period_end.desc
 ```
 
-Returns the 8 most recent quarters in reverse-chronological order. Walk
-the list and pull `financials.income_statement.revenues.value` from
-each row.
+Returns the 12 most recent quarters in reverse-chronological order, Q4
+included. `quant_garage.financials` joins them with the balance sheet and
+cash flow rows by period end and exposes revenue as
+`financials.income_statement.revenues.value`.
 
-**The Q4 / 10-K row gotcha.** When a company files a 10-K at year-end,
-the API often returns a fiscal-year-end row in the quarterly view
-that has only balance-sheet data and `null` for the income statement
-fields. Verified on CRM 2026-06-23:
-
-- Q1 2027 (end 2026-04-30): full income statement ✓
-- Q4 2026 (end 2026-01-31): income statement entirely `null`, balance
-  sheet present
-- Q3 2026: missing entirely from the quarterly view (the 10-K row
-  replaces it)
-- Q2 2026 (end 2025-07-31): full income statement ✓
+A quarter can be missing from one of the three statements.
 
 When iterating, **drop rows where `revenues.value` is null** (don't
 treat them as zero, which would tank the growth calc). The skill's

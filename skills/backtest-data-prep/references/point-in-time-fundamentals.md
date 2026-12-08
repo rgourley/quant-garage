@@ -44,11 +44,9 @@ For US-listed common stock, the canonical methodology:
    2023-01-26, the fundamentals are "available" to a backtest starting
    2023-01-27 (or later, if you want to model time for the market to
    digest the print).
-3. NEVER use the `filing_date` from Massive's `/vX/reference/financials`
-   endpoint as the join date. That's the 10-Q date, which is typically
-   1-2 days AFTER the 8-K, sometimes a week. Using filing_date is
-   conservative (you under-use information) but it's not the
-   methodologically correct date; the 8-K is.
+3. NEVER use the `filing_date` from Massive's `/stocks/financials/v1`
+   endpoints as the join date. That's the latest filing that restated the
+   period, often a year after the original. Use the 8-K.
 
 ## How earnings-drilldown does it
 
@@ -90,9 +88,9 @@ Three options, in increasing rigor:
    without fundamentals; the dataset is complete for those strategies.
 
 2. **Join with a lag.** If the backtest needs fundamentals, join
-   Massive's `/vX/reference/financials` with `filing_date + 5 trading
-   days` as the join date. The 5-day lag is conservative; it under-
-   uses information but never look-ahead. Adequate for academic-style
+   Massive's `/stocks/financials/v1` rows with `period_end + 90 days`
+   as the join date. The lag is conservative for on-time filers; it
+   under-uses information. Values can still include later restatements. Adequate for academic-style
    factor work where the bias direction matters more than the
    magnitude.
 
@@ -128,10 +126,10 @@ In v1, the manifest line is:
 ```
 Fundamentals: NOT INCLUDED. This dataset is OHLCV-only. For point-in-time
 fundamentals, use earnings-drilldown (8-K acceptance methodology) or join
-/vX/reference/financials with a 5-trading-day lag on filing_date as a
-conservative substitute.
+/stocks/financials/v1 with a 90-day lag on period_end as a conservative
+substitute.
 ```
 
 When v2 ships fundamentals, the line changes to document the join
-method actually used (8-K + 1 day, or filing_date + 5 days, or the
+method actually used (8-K + 1 day, or period_end + 90 days, or the
 consumer's choice).

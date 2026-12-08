@@ -27,6 +27,7 @@ from .. import (
     top_quartile_threshold,
     concentration_z_score,
 )
+from ..financials import fetch_quarterly_financials, financials_sources
 
 
 client = MassiveClient()
@@ -208,12 +209,11 @@ def get_ttm_ocf(ticker):
     Returns (ttm_ocf, last_filing_end_date) or (None, None) when unavailable.
     Note: this is Operating CF, not FCF. See references/filtering-methodology.md.
     """
-    path = f"/vX/reference/financials?ticker={ticker}&timeframe=quarterly&limit=4&order=desc"
     try:
-        doc, _ = client.get(path)
+        rows = fetch_quarterly_financials(
+            client, ticker, limit=4, statements=("cash_flow_statement",))
     except FetchError:
         return None, None
-    rows = doc.get("results") or []
     if not rows:
         return None, None
     vals = []
@@ -805,9 +805,9 @@ def run(
                 n["factors"]["ocf_yield"] = ttm_ocf / mcap
             else:
                 n["factors"]["ocf_yield"] = None
-        sources.append({"endpoint": "https://api.polygon.io/vX/reference/financials",
-                        "fetched_at": utcnow_iso(),
-                        "context": "TTM operating cash flow per survivor"})
+        sources.extend(financials_sources(
+            utcnow_iso(), "TTM operating cash flow per survivor",
+            statements=("cash_flow_statement",)))
 
     if args.ocf_yield_min is not None:
         names = [n for n in names

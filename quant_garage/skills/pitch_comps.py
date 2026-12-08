@@ -30,6 +30,7 @@ from .. import (
     operating_income_annualized,
     select_peers,
 )
+from ..financials import fetch_quarterly_financials, financials_sources
 
 
 # Minimum peer count for OLS regression. Below this we skip the
@@ -76,17 +77,14 @@ def get_financials(ticker, limit=8):
     """Returns the raw list of up to `limit` quarterly rows, reverse chrono.
 
     Iterating consumers should drop rows where the income statement is empty
-    (10-K fiscal-year-end rows often have only the balance sheet). See
+    (a quarter can be missing from one of the three statements). See
     skills/pitch-comps/references/growth-and-profitability.md.
     """
-    path = (f"/vX/reference/financials?ticker={ticker}"
-            f"&timeframe=quarterly&limit={limit}&order=desc")
     try:
-        doc, _ = client.get(path)
+        return fetch_quarterly_financials(client, ticker, limit)
     except FetchError as exc:
         print(f"  WARN: financials for {ticker}: {exc}", file=sys.stderr)
         return []
-    return doc.get("results") or []
 
 
 def _val(node, key):
@@ -271,9 +269,7 @@ def compute_ev_components(market_cap, metrics, ticker):
     sensible default for equity value.
 
     Fallback fix (2026-06-26): cash and total_debt no longer raise. Massive's
-    /vX/reference/financials does not reliably populate either field
-    (AAPL has no 'cash' or 'total_debt' at all; only 'long_term_debt'),
-    so strictly requiring them silently dropped most peers from EV/EBITDA
+    financials do not populate either field for every name, so strictly requiring them silently dropped most peers from EV/EBITDA
     comparison. They now default to 0 with an explicit source tag so the
     audit trail records which path was used. Tier caveats fire upstream
     when too many peers in a run fell back.
@@ -384,9 +380,8 @@ def assemble_name(ticker, sources):
                     "context": f"current price for {ticker}"})
 
     rows = get_financials(ticker, limit=12)
-    sources.append({"endpoint": "https://api.polygon.io/vX/reference/financials",
-                    "fetched_at": utcnow_iso(),
-                    "context": f"8q quarterly financials for {ticker}"})
+    sources.extend(financials_sources(
+        utcnow_iso(), f"quarterly financials for {ticker}"))
 
     metrics = compute_metrics_from_financials(rows)
     mcap = det.get("market_cap")

@@ -26,8 +26,14 @@ tiers:
 endpoints:
   - GET /v3/reference/tickers/{ticker}
   - GET /v2/snapshot/locale/us/markets/stocks/tickers/{ticker}
-  - GET /vX/reference/financials
+  - GET /stocks/financials/v1/income-statements
+  - GET /stocks/financials/v1/balance-sheets
+  - GET /stocks/financials/v1/cash-flow-statements
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them every multiple is null.
+
   Note-mode flash-note skill that sanity-checks an internal analyst valuation
   thesis. The analyst hands over target_price + assumed_growth + assumed_margin
   + horizon_years; the skill pulls the live name, builds the peer set
@@ -45,14 +51,13 @@ notes: |
   from pitch-comps; this skill's references cross-link rather than duplicate.
 
   Real-data gotchas (inherited from pitch-comps and revalidated here):
-    - Cash and short-term investments not exposed as named fields on the
-      balance sheet endpoint. Target-implied EV uses
+    - EV subtracts cash and equivalents, not short-term investments.
+      Target-implied EV uses
       market_cap + long_term_debt (subject's actual LTD, not the analyst's
       assumption). The simplification biases EV slightly high for cash-rich
       names; documented per multiples-methodology.
-    - D&A null for most software comps. EBITDA falls back to operating
-      income; the resulting EV/EBITDA proxy is closer to EV/EBIT but
-      consistent across the peer set.
+    - D&A comes from the cash flow statement. EBITDA is null when no D&A
+      is reported.
     - When assumed_margin produces a target EBITDA that's positive even
       though the subject's TTM EBITDA is negative, EV/EBITDA is still
       computed (the analyst is projecting a future margin, not reading the

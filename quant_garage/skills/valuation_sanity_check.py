@@ -33,6 +33,7 @@ from .. import (
     percentile_summary,
     select_peers,
 )
+from ..financials import fetch_quarterly_financials, financials_sources
 
 
 client = MassiveClient()
@@ -94,14 +95,11 @@ def get_snapshot_price(ticker):
 
 
 def get_financials(ticker, limit=8):
-    path = (f"/vX/reference/financials?ticker={ticker}"
-            f"&timeframe=quarterly&limit={limit}&order=desc")
     try:
-        doc, _ = client.get(path)
+        return fetch_quarterly_financials(client, ticker, limit)
     except FetchError as exc:
         print(f"  WARN: financials for {ticker}: {exc}", file=sys.stderr)
         return []
-    return doc.get("results") or []
 
 
 def _val(node, key):
@@ -306,9 +304,7 @@ def compute_ev_components(market_cap, metrics, ticker):
     sensible default for equity value.
 
     Fallback fix (2026-06-26): cash and total_debt no longer raise. Massive's
-    /vX/reference/financials does not reliably populate either field
-    (AAPL has no 'cash' or 'total_debt' at all; only 'long_term_debt'),
-    so strictly requiring them silently dropped most peers from EV/EBITDA
+    financials do not populate either field for every name, so strictly requiring them silently dropped most peers from EV/EBITDA
     comparison and broke --mc mode (exit_multiple n=0). They now default
     to 0 with an explicit source tag so the audit trail records which
     path was used. Tier caveats fire upstream when too many peers in a
@@ -399,9 +395,8 @@ def assemble_name(ticker, sources):
                     "fetched_at": utcnow_iso(),
                     "context": f"current price for {ticker}"})
     rows = get_financials(ticker, limit=12)
-    sources.append({"endpoint": "https://api.polygon.io/vX/reference/financials",
-                    "fetched_at": utcnow_iso(),
-                    "context": f"8q quarterly financials for {ticker}"})
+    sources.extend(financials_sources(
+        utcnow_iso(), f"quarterly financials for {ticker}"))
     metrics = compute_metrics_from_financials(rows)
 
     # C12: prefer weighted-diluted shares from financials. Falls back to the

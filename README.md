@@ -24,7 +24,7 @@ framework. Built in the garage, not the trading floor.
 
 **Needs a [Massive API key](https://massive.com/pricing).** Free Basic
 tier runs twenty-one of the primitives plus most workflows end-to-end;
-$29/month Stocks Starter opens thirty-nine of the forty-two primitives
+$29/month Stocks Starter opens thirty-seven of the forty-two primitives
 and every workflow. One primitive (prediction-market-monitor) needs
 no Massive key at all — it uses Kalshi's public read-only API.
 
@@ -721,10 +721,11 @@ name via the SEC EDGAR fallback. Good place to try the framework.
 Most people end up wanting **Stocks Starter at $29 per month**. That
 unlocks unlimited rate, 15-minute delayed real-time quotes, options
 contract reference data, and the bulk grouped-aggregates endpoint
-that powers the universe screeners. Thirty-nine of the forty-two
+that powers the universe screeners. Thirty-seven of the forty-two
 tools run on this tier (crypto-vol-scanner, full-fidelity
-options-structure-analyzer, guidance-tracker, and analyst-tracker
-need separate plans; the latter two are Benzinga add-ons). Every workflow
+options-structure-analyzer, pitch-comps, valuation-sanity-check,
+guidance-tracker, and analyst-tracker need separate plans; the last two
+are Benzinga add-ons). Every workflow
 composite runs on Starter.
 
 Specific tools need specific add-ons:
@@ -738,6 +739,9 @@ Specific tools need specific add-ons:
   last 8 prints. So the SEC fallback works, you just lose the
   consensus number.
 - **Benzinga News** for `news-scanner`: ~$99/month
+- **Financials & Ratios** for `pitch-comps`, `valuation-sanity-check` and
+  the value and quality factors in `factor-research`: $29/month, or
+  included in Stocks Advanced
 - **Crypto Starter** for `crypto-vol-scanner`: $29/month
 - **Stocks Advanced** for live-mode `portfolio-mark` with real-time
   WebSocket: $199/month. Delayed-mode portfolio-mark runs fine on
@@ -755,7 +759,7 @@ exact plan + add-ons it needs.
 ## Setup
 
 Get a [Massive API key](https://massive.com/pricing). Free Basic runs
-eighteen tools end to end; Stocks Starter ($29/month) opens thirty-eight.
+eighteen tools end to end; Stocks Starter ($29/month) opens thirty-seven.
 
 ```bash
 export MASSIVE_API_KEY=your_key_here

@@ -138,7 +138,7 @@ If no analog within 20% of current IV30 exists, omit this field
   straddle and current IV30
 - `GET /v2/aggs/ticker/{ticker}/range/1/day/{from}/{to}`: historical
   daily closes for realized move calculation
-- `GET /vX/reference/financials`: historical earnings dates
+- SEC EDGAR 8-K item 2.02 filings: historical earnings dates
 - Full mode only: `GET /v2/aggs/ticker/O:{occ}/range/1/day/...` for
   per-print IV at past prints (used for the analog calculation)
 

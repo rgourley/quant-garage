@@ -26,9 +26,15 @@ tiers:
 endpoints:
   - GET /v3/reference/tickers/{ticker}
   - GET /v2/snapshot/locale/us/markets/stocks/tickers/{ticker}
-  - GET /vX/reference/financials
+  - GET /stocks/financials/v1/income-statements
+  - GET /stocks/financials/v1/balance-sheets
+  - GET /stocks/financials/v1/cash-flow-statements
   - GET /v2/aggs/ticker/{ticker}/range/1/day
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them every multiple is null.
+
   Second table-mode skill in the suite. Inherits the canonical table
   rendering rules from universe-builder (see
   skills/universe-builder/references/rendering.md) with comp-set-specific
@@ -45,12 +51,10 @@ notes: |
 
   Real-data gotchas documented inline in the references and the SKILL.md
   "doesn't handle (yet)" section:
-    - D&A is null for software peers in Massive's financials endpoint.
-      "EV/EBITDA" in v1 is operating-income-based when D&A isn't
-      available, labeled so consumers know.
-    - Cash and short-term investments are not exposed as named fields
-      on the balance sheet endpoint. EV = market_cap + long_term_debt,
-      with documented fallback to market_cap when LTD is also null.
+    - D&A comes from the cash flow statement. The income statement
+      reports 0 when a company doesn't break it out.
+    - EV subtracts cash and equivalents, not short-term investments.
+      Long-term debt includes capital leases.
     - Foreign issuer ADRs (SAP, ASML) often have empty financials in
       Massive's endpoint. They render with null multiples and don't
       contribute to summary stats or the regression.

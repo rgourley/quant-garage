@@ -27,9 +27,13 @@ endpoints:
   - GET /v3/reference/tickers
   - GET /v3/reference/tickers/{ticker}
   - GET /v2/aggs/grouped/locale/us/market/stocks/{date}
-  - GET /vX/reference/financials
+  - GET /stocks/financials/v1/cash-flow-statements
   - GET /v3/reference/options/contracts
 notes: |
+  The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials
+  & Ratios add-on ($29/month), on top of the tier listed above. Without
+  them the operating cash flow yield factor is null.
+
   First table-mode skill in the suite. Rendering rules in
   references/rendering.md become the template for future table skills
   (factor-research, pitch-comps). The free-tier on-ramp: every other

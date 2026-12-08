@@ -22,6 +22,11 @@ A few things to know up front:
   your asset-class plan. Skills marked with **Benzinga Earnings** above
   need that add-on for press release dates and consensus EPS; without
   it, the underlying beat/miss math is wrong.
+- **Company financials are a separate add-on.** Income statements, balance
+  sheets and cash flow need Stocks Advanced or Financials & Ratios
+  ($29/m). Skills marked **Financials** below need it. `earnings-drilldown`
+  and `universe-builder` run without it but lose EPS actuals and operating
+  cash flow yield.
 - **Rate limits aren't the gate on paid plans.** Free Basic is 5
   calls/min. Every paid tier is effectively unlimited. The actual gates
   are real-time data, deep history, options/crypto access, and WebSocket
@@ -47,9 +52,9 @@ A few things to know up front:
 | `news-scanner` | REST | Stocks Basic | News + sentiment included with stocks |
 | `t+1-settlement-prep` | REST | Stocks Basic | Logic-heavy, light API |
 | `factor-research` (lite) | REST | Stocks Basic | Single factor on free; multi-factor needs paid |
-| `factor-research` (full) | Flat files | Stocks Starter | Bulk daily aggregates, no rate-limit pain |
-| `pitch-comps` | REST | Stocks Starter | Fundamentals + delayed price |
-| `valuation-sanity-check` | REST | Stocks Starter | Current price + financials |
+| `factor-research` (full) | Flat files | Stocks Starter + Financials | Bulk daily aggregates, no rate-limit pain |
+| `pitch-comps` | REST | Stocks Starter + Financials | Fundamentals + delayed price |
+| `valuation-sanity-check` | REST | Stocks Starter + Financials | Current price + financials |
 | `position-sizer` | REST | Stocks Starter | Daily aggs per name; runs on free Basic too, slower |
 | `technical-briefing` | REST | Stocks Starter | Daily aggs + snapshot for one name; runs on free Basic too, slower |
 | `market-regime` | REST | Stocks Starter | Daily aggs for SPY + VIX + 11 sector ETFs; runs on free Basic too, slower |

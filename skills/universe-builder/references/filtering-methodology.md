@@ -116,8 +116,8 @@ you're about to drop anyway.
 
 ### Operating cash flow yield (`ocf_yield_min`)
 
-- Field: `financials.cash_flow_statement.net_cash_flow_from_operating_activities`
-  on `/vX/reference/financials?ticker={ticker}&timeframe=quarterly&limit=4`,
+- Field: `net_cash_from_operating_activities`
+  on `/stocks/financials/v1/cash-flow-statements?tickers={ticker}&timeframe=quarterly&limit=4`,
   summed TTM, divided by market cap.
 - Direction: higher = better
 - Threshold examples: 3% = decent yield; 5% = strong; 8% = exceptional

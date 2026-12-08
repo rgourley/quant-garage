@@ -21,9 +21,9 @@ weeks AFTER the press release. Reaction windows must use the press
 release date, never the 10-Q filing date.
 
 Use Benzinga `/benzinga/v1/earnings` for the press release date+time.
-Do not use `/vX/reference/financials` for earnings dates: it returns
-10-Q filing dates, which lag the press release by weeks and break
-every downstream reaction calculation.
+Do not use the financials endpoints for earnings dates: `filing_date`
+there is the latest filing that restated the quarter, which breaks every
+downstream reaction calculation.
 
 ## The numbers
 

@@ -36,6 +36,7 @@ from .. import (
     utcnow_iso,
     newey_west_se,
 )
+from ..financials import fetch_quarterly_financials, financials_sources
 
 
 TODAY = today()
@@ -311,8 +312,9 @@ _SHARES_FIELDS = (
 
 
 # C11.b-style fallback chains for the fundamentals fields the factor panel
-# consumes. Massive's /vX/reference/financials has documented coverage gaps:
-# many filings populate `net_income_loss` but not `net_income`, or `equity`
+# consumes. Massive's retired /vX/reference/financials had coverage gaps (the
+# v1 adapter in quant_garage.financials emits the first name in each chain):
+# many filings populated `net_income_loss` but not `net_income`, or `equity`
 # but not `stockholders_equity` (or vice versa for older filings), and revenue
 # is split between `revenues`, `revenue`, and (for some financial-services
 # names) `net_revenue` / `total_revenue`. Without these chains, the factors
@@ -377,6 +379,9 @@ def _pick_shares_from_filing(fin):
     return None, None
 
 
+_FUNDAMENTALS_STATEMENTS = ("income_statement", "balance_sheet")
+
+
 def fetch_fundamentals(universe):
     """Pull up to ~5 years of quarterly filings per ticker for point-in-time use.
 
@@ -404,9 +409,9 @@ def fetch_fundamentals(universe):
     so a stale single-annual cache from a prior run isn't reused.
     """
     print(f"Pulling point-in-time fundamentals for {len(universe)} names...", file=sys.stderr)
-    # v2 cache file: prior v1 had only equity / net_income (no fallback chains,
-    # no revenue, no source tags). Don't reuse it.
-    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v2.json")
+    # v3 cache file: v2 was filled from /vX/reference/financials and may hold
+    # empty lists from after that endpoint was retired. Don't reuse it.
+    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v3.json")
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             return json.load(f)
@@ -415,13 +420,11 @@ def fetch_fundamentals(universe):
         try:
             # quarterly cadence x 80 rows = up to ~20 years of history per ticker;
             # period_of_report_date filter is applied client-side at each rebalance.
-            d = fetch_rest(
-                f"/vX/reference/financials?ticker={tk}&timeframe=quarterly&limit=80&order=desc"
-            )
-            rows = d.get("results") or []
+            rows = fetch_quarterly_financials(
+                client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS)
             filings = []
             for r in rows:
-                porp = r.get("period_of_report_date")
+                porp = r.get("end_date")
                 if not porp:
                     continue
                 fin = r.get("financials") or {}
@@ -457,6 +460,11 @@ def fetch_fundamentals(universe):
             done += 1
             if done % 50 == 0:
                 print(f"  {done}/{len(universe)} fundamentals fetched", file=sys.stderr)
+    if not any(out.values()):
+        # Usually a plan without Financials & Ratios. Don't cache the gap.
+        print("  WARN: no fundamentals returned for any name; value and quality "
+              "factors will be empty", file=sys.stderr)
+        return out
     with open(cache_path, "w") as f:
         json.dump(out, f)
     return out
@@ -1371,8 +1379,9 @@ def run(
          "context": "universe construction"},
         {"endpoint": "https://api.polygon.io/v3/reference/tickers/{ticker}", "fetched_at": run_at,
          "context": "per-name market cap for universe ranking"},
-        {"endpoint": "https://api.polygon.io/vX/reference/financials", "fetched_at": run_at,
-         "context": "annual book equity + net income for value and quality factors"},
+        *financials_sources(
+            run_at, "quarterly book equity + net income for value and quality factors",
+            statements=_FUNDAMENTALS_STATEMENTS),
     ]
     if interface_used == "flat-files":
         sources.append({

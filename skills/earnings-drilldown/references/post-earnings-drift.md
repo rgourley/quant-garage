@@ -84,7 +84,7 @@ sector beta is queued as a `references/peer-reaction.md` extension.
 
 - `GET /v2/aggs/ticker/{ticker}/range/1/day/{from}/{to}`: for both
   the name and SPY
-- `GET /vX/reference/financials`: for surprise sign per historical
+- `GET /stocks/financials/v1/income-statements`: for surprise sign per historical
   print
 
 ## What goes in the JSON
