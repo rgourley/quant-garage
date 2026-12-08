@@ -29,6 +29,7 @@ endpoints:
   - GET /v3/reference/tickers/{ticker}
   - GET /stocks/financials/v1/income-statements
   - GET /stocks/financials/v1/balance-sheets
+  - GET /stocks/filings/vX/index
   - GET /v3/snapshot/locale/us/markets/stocks/tickers
 notes: |
   The /stocks/financials/v1 endpoints need Stocks Advanced or the Financials

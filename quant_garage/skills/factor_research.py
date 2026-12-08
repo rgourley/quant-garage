@@ -36,7 +36,13 @@ from .. import (
     utcnow_iso,
     newey_west_se,
 )
-from ..financials import fetch_quarterly_financials, financials_sources
+from ..financials import (
+    FILINGS_INDEX_ENDPOINT,
+    fetch_original_filing_dates,
+    fetch_quarterly_financials,
+    financials_sources,
+    public_date,
+)
 
 
 TODAY = today()
@@ -188,7 +194,7 @@ def trading_days(start, end):
 def _build_factor_universe(target_size):
     """Pull top-N by current market cap. Returns (rows, candidates_count, truncated).
 
-    rows is list of {ticker, name, market_cap}.
+    rows is list of {ticker, name, market_cap, shares_outstanding}.
     candidates_count is the raw pre-filter universe-pull size.
     truncated is True when the candidate pull hit the hard_cap; downstream
     surfaces a tier_caveat naming the cap so consumers know IC numbers
@@ -200,7 +206,7 @@ def _build_factor_universe(target_size):
     enriched, market-cap-ranked variant, so we keep a script-local
     helper rather than swapping in the lib version."""
     print(f"Building universe (top {target_size} by market cap)...", file=sys.stderr)
-    cache_path = os.path.join(CACHE_DIR, f"universe_top_{target_size}.json")
+    cache_path = os.path.join(CACHE_DIR, f"universe_v2_top_{target_size}.json")
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             # Cached path: truncation flag is not persisted (the cache predates
@@ -233,7 +239,8 @@ def _build_factor_universe(target_size):
             r = d.get("results") or {}
             mc = r.get("market_cap")
             name = r.get("name")
-            return (tk, mc, name) if mc else None
+            shares = r.get("weighted_shares_outstanding")
+            return (tk, mc, name, shares) if mc else None
         except Exception:
             return None
 
@@ -245,8 +252,8 @@ def _build_factor_universe(target_size):
             if r:
                 rows.append(r)
     rows.sort(key=lambda x: x[1], reverse=True)
-    top = [{"ticker": tk, "market_cap": mc, "name": name}
-           for tk, mc, name in rows[:target_size]]
+    top = [{"ticker": tk, "market_cap": mc, "name": name, "shares_outstanding": shares}
+           for tk, mc, name, shares in rows[:target_size]]
     with open(cache_path, "w") as f:
         json.dump(top, f)
     return top, candidates_pulled, truncated
@@ -381,6 +388,29 @@ def _pick_shares_from_filing(fin):
 
 _FUNDAMENTALS_STATEMENTS = ("income_statement", "balance_sheet")
 
+# Reported and listed share counts this many times apart are in different
+# units, not just diluted vs basic or a buyback.
+_SHARE_UNIT_MISMATCH = 5.0
+
+
+def _align_share_units(filings, listed_shares):
+    """Rescale filing share counts to the listed class, in place.
+
+    Filings report one count per company. For BRK.A that is in Class B
+    equivalents, 1,500 per A share, so shares x price overstates market cap
+    1,500-fold. `listed_shares` (ticker details) is in units of the ticker's
+    own class. `filings` must be sorted most-recent first.
+    """
+    reported = next((f["shares"] for f in filings if f["shares"]), None)
+    if not reported or not listed_shares:
+        return
+    ratio = listed_shares / reported
+    if 1 / _SHARE_UNIT_MISMATCH < ratio < _SHARE_UNIT_MISMATCH:
+        return
+    for f in filings:
+        if f["shares"]:
+            f["shares"] *= ratio
+
 
 def fetch_fundamentals(universe):
     """Pull up to ~5 years of quarterly filings per ticker for point-in-time use.
@@ -389,13 +419,14 @@ def fetch_fundamentals(universe):
     ticker, which forced both the value factor (mcap proxy) and the quality
     factor (ROE) to be either look-ahead-biased or constant across all
     historical months. The fix pulls the filing history once per ticker and
-    lets callers select the latest filing with
-    `period_of_report_date <= rebalance_date` at each monthly rebalance.
+    lets callers select the latest quarter with
+    `public_date < rebalance_date` at each monthly rebalance.
 
     Returns
     -------
     dict[ticker] -> list[dict] (most-recent first), where each dict has:
         period_of_report_date: ISO date string ('YYYY-MM-DD')
+        public_date: ISO date the quarter's 10-Q or 10-K was first filed
         shares: float or None  (via _SHARES_FIELDS fallback chain)
         shares_source: str or None
         book_equity: float or None  (via _EQUITY_FIELDS fallback chain)
@@ -409,19 +440,21 @@ def fetch_fundamentals(universe):
     so a stale single-annual cache from a prior run isn't reused.
     """
     print(f"Pulling point-in-time fundamentals for {len(universe)} names...", file=sys.stderr)
-    # v3 cache file: v2 was filled from /vX/reference/financials and may hold
-    # empty lists from after that endpoint was retired. Don't reuse it.
-    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v3.json")
+    # v4 cache file: v3 has no public_date and unaligned share units. Don't
+    # reuse it.
+    cache_path = os.path.join(CACHE_DIR, "fundamentals_pit_v4.json")
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             return json.load(f)
 
-    def get_one(tk):
+    def get_one(tk, listed_shares):
         try:
             # quarterly cadence x 80 rows = up to ~20 years of history per ticker;
-            # period_of_report_date filter is applied client-side at each rebalance.
+            # public_date filter is applied client-side at each rebalance.
             rows = fetch_quarterly_financials(
                 client, tk, limit=80, statements=_FUNDAMENTALS_STATEMENTS)
+            cik = next((r["cik"] for r in rows if r.get("cik")), None)
+            filing_dates = fetch_original_filing_dates(client, cik) if cik else []
             filings = []
             for r in rows:
                 porp = r.get("end_date")
@@ -434,6 +467,7 @@ def fetch_fundamentals(universe):
                 shares_val, shares_source = _pick_shares_from_filing(fin)
                 filings.append({
                     "period_of_report_date": porp,
+                    "public_date": public_date(porp, filing_dates),
                     "shares": shares_val,
                     "shares_source": shares_source,
                     "book_equity": equity_val,
@@ -446,13 +480,15 @@ def fetch_fundamentals(universe):
             # Most-recent first (the API returns desc, but be explicit so
             # the lookup helpers can stop at the first hit).
             filings.sort(key=lambda x: x["period_of_report_date"], reverse=True)
+            _align_share_units(filings, listed_shares)
             return tk, filings
         except Exception:
             return tk, []
 
     out = {}
     with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = {pool.submit(get_one, t["ticker"]): t["ticker"] for t in universe}
+        futures = {pool.submit(get_one, t["ticker"], t.get("shares_outstanding")): t["ticker"]
+                   for t in universe}
         done = 0
         for f in as_completed(futures):
             tk, filings = f.result()
@@ -471,13 +507,14 @@ def fetch_fundamentals(universe):
 
 
 def _latest_filing_before(filings, rebal_date):
-    """Pick the most recent filing with period_of_report_date <= rebal_date.
+    """Pick the most recent quarter already filed before rebal_date. Filings
+    often land after the close, so one made on rebal_date doesn't count.
     `filings` must be sorted most-recent first. Returns the filing dict or None."""
     if not filings:
         return None
     cutoff = rebal_date.strftime("%Y-%m-%d") if hasattr(rebal_date, "strftime") else str(rebal_date)[:10]
     for f in filings:
-        if f["period_of_report_date"] <= cutoff:
+        if f["public_date"] < cutoff:
             return f
     return None
 
@@ -1382,6 +1419,8 @@ def run(
         *financials_sources(
             run_at, "quarterly book equity + net income for value and quality factors",
             statements=_FUNDAMENTALS_STATEMENTS),
+        {"endpoint": f"https://api.polygon.io{FILINGS_INDEX_ENDPOINT}", "fetched_at": run_at,
+         "context": "original 10-Q and 10-K filing dates for point-in-time fundamentals"},
     ]
     if interface_used == "flat-files":
         sources.append({
@@ -1404,10 +1443,10 @@ def run(
 
     base_caveats = [
         f"Interface used: {interface_used}",
-        "Value and quality factors use point-in-time fundamentals: at each "
-        "rebalance, the most recent quarterly filing with "
-        "period_of_report_date <= rebalance_date drives shares-outstanding, "
-        "book_equity, and net_income. Tickers without a pre-rebalance filing "
+        "Size, value and quality factors use point-in-time fundamentals: at "
+        "each rebalance, the most recent quarter whose 10-Q or 10-K was filed "
+        "before the rebalance date drives shares-outstanding, book_equity, "
+        "and net_income. Figures can include later restatements. Tickers without a pre-rebalance filing "
         "are excluded from the cross-section for that month only.",
         "IC t-stats use Newey-West HAC standard errors with lag = horizon - 1 "
         "months to correct for the overlap induced by k-month forward returns "

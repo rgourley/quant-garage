@@ -155,6 +155,9 @@ rendered format here is the Claude Code default.
 - `GET /stocks/financials/v1/income-statements` and `/stocks/financials/v1/balance-sheets`
   (`tickers={T}&timeframe=quarterly&limit=80`): per-name net income,
   revenue, diluted shares and shareholders' equity. Two calls per name.
+- `GET /stocks/filings/vX/index` (`cik={CIK}&form_type.any_of=10-Q,10-K`):
+  original filing dates, so a quarter is used only once public. One call
+  per name.
 - `GET /v3/snapshot/locale/us/markets/stocks/tickers`: optional, used
   to enrich the current decile membership block with company names if
   not already in the ticker details cache.
@@ -180,13 +183,9 @@ rendered format here is the Claude Code default.
   The sector-neutral version is a clean PR extension; the schema
   reserves space for it (`factor_returns_sector_neutral`).
 
-- **Fundamental-data lag.** The financials endpoint returns the most
-  recent annual filing. For a true point-in-time, the factor on
-  2021-12-15 should use the 10-K filed by 2021-12-15, not the one
-  filed later. The skill currently uses "most recent annual" for the
-  full window; this overstates value and quality ICs because the
-  signal contains forward-looking information. Documented as a
-  caveat. PR queued.
+- **As-first-reported fundamentals.** Each rebalance uses only quarters
+  already filed with the SEC, but the figures are Massive's latest
+  version, so a later restatement can leak into an earlier month.
 
 - **Macro/style regime overlay.** The take identifies which factor is
   working in the current regime but doesn't run a formal regime
