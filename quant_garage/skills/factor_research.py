@@ -862,7 +862,9 @@ def compute_ics(factor_df, prices, horizons=(1, 3, 6, 12)):
                     "ic": None,
                 })
                 continue
-            rho, _ = spearmanr(score[mask], ret[mask])
+            # spearmanr pairs by position, and column order differs between panels.
+            names_t = mask.index[mask]
+            rho, _ = spearmanr(score[names_t], ret[names_t])
             if math.isnan(rho):
                 pair_counts.append({
                     "date": pd.Timestamp(t).strftime("%Y-%m-%d"),
@@ -967,7 +969,8 @@ def compute_signal_correlation(factor_dfs):
                 mask = si.notna() & sj.notna()
                 if mask.sum() < 30:
                     continue
-                rho, _ = spearmanr(si[mask], sj[mask])
+                names_t = mask.index[mask]
+                rho, _ = spearmanr(si[names_t], sj[names_t])
                 if not math.isnan(rho):
                     corrs.append(rho)
             if corrs:
