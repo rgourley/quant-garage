@@ -48,7 +48,7 @@ from .universe import (
     top_quartile_threshold,
     concentration_z_score,
 )
-from .output import OutputFormat, resolve_output_format, emit_to_stdout
+from .output import OutputFormat, resolve_output_format, emit_to_stdout, use_utf8_output
 from .annualize import (
     ltm_sum,
     annualize_quarter,
@@ -124,6 +124,7 @@ __all__ = [
     "OutputFormat",
     "resolve_output_format",
     "emit_to_stdout",
+    "use_utf8_output",
     "ltm_sum",
     "annualize_quarter",
     "operating_income",

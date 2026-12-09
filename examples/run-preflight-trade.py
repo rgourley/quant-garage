@@ -8,6 +8,10 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from quant_garage.output import use_utf8_output  # noqa: E402
+
+use_utf8_output()
+
 from quant_garage.skills.preflight_trade import run, render
 
 
@@ -47,7 +51,7 @@ def main() -> int:
         print(json.dumps(payload, indent=2, default=str))
 
     if args.out:
-        with open(args.out, "w") as f:
+        with open(args.out, "w", encoding="utf-8") as f:
             f.write(f"# preflight-trade output\n\n{payload['scan_params']['ticker']} · {payload['scan_params']['action']}\n\n")
             f.write("## Rendered\n\n```\n")
             f.write(rendered)

@@ -220,7 +220,7 @@ def _cached_json(name, fetch):
         with open(path) as f:
             return json.load(f)
     value = fetch()
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(value, f)
     return value
 
@@ -270,7 +270,7 @@ def fetch_market_caps(day, tickers):
                     n_failed += 1
                 else:
                     caps[tk] = cap
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(caps, f)
     return {tk: caps[tk] for tk in tickers if tk in caps}, n_failed
 
@@ -673,7 +673,7 @@ def fetch_fundamentals(securities):
               "factors will be empty", file=sys.stderr)
         return out
     cached.update({cache_key[k]: v for k, v in out.items()})
-    with open(cache_path, "w") as f:
+    with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(cached, f)
     return out
 
