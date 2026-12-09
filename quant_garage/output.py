@@ -70,3 +70,24 @@ def emit_to_stdout(rendered: str, payload: Any, fmt: OutputFormat) -> None:
     print(rendered)
     print()
     print(_json.dumps(payload, indent=2, default=str))
+
+
+def use_utf8_output() -> None:
+    """Make stdout and stderr write UTF-8, whatever the platform default.
+
+    Reports contain characters such as arrows, sigma and Greek letters. On
+    Windows, output that is redirected to a file or read by another program
+    (an agent, a pipe) uses the legacy code page, such as cp1252, which
+    cannot encode them, so the run dies with UnicodeEncodeError before
+    printing anything. The examples/run-*.py scripts call this first.
+    Streams that are already UTF-8, or that cannot be reconfigured (a
+    notebook's output stream, for one), are left as they are.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").replace("-", "").lower()
+        reconfigure = getattr(stream, "reconfigure", None)
+        if encoding != "utf8" and reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8")
+            except (ValueError, OSError):
+                pass

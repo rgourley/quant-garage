@@ -26,6 +26,10 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from quant_garage.output import use_utf8_output  # noqa: E402
+
+use_utf8_output()
+
 from quant_garage.skills.portfolio_rebalancer import run, render
 
 
@@ -97,7 +101,7 @@ def main() -> int:
         print(json.dumps(payload, indent=2, default=str))
 
     if args.out:
-        with open(args.out, "w") as f:
+        with open(args.out, "w", encoding="utf-8") as f:
             f.write(f"# portfolio-rebalancer output\n\n")
             f.write(f"Book value: {payload['scan_params']['book_value']}\n")
             f.write(f"Caps: variance-share <= {payload['scan_params']['max_variance_share']}, "

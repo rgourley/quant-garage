@@ -269,7 +269,7 @@ def build_universe_seed(seed, target_size):
     # Enrich (idempotent if already enriched)
     details = enrich_tickers(ticker_list)
     out = [d for d in details if d]
-    with open(cache_path, "w") as f:
+    with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(out, f)
     return out
 
@@ -340,7 +340,7 @@ def fetch_splits(ticker_list, window_start, window_end):
             if done % 25 == 0:
                 print(f"    {done}/{len(ticker_list)} splits fetched", file=sys.stderr)
 
-    with open(cache_path, "w") as f:
+    with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(out, f)
     return out
 
@@ -373,7 +373,7 @@ def fetch_dividends(ticker_list, window_start, window_end):
             if done % 25 == 0:
                 print(f"    {done}/{len(ticker_list)} dividends fetched", file=sys.stderr)
 
-    with open(cache_path, "w") as f:
+    with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(out, f)
     return out
 
@@ -1245,12 +1245,12 @@ def run(
 
     # Write manifest
     manifest_path = os.path.join(out_dir, "manifest.md")
-    with open(manifest_path, "w") as f:
+    with open(manifest_path, "w", encoding="utf-8") as f:
         f.write(render_manifest(payload, out_dir))
 
     # Write edge-cases log
     edge_path = os.path.join(out_dir, "edge-cases.log")
-    with open(edge_path, "w") as f:
+    with open(edge_path, "w", encoding="utf-8") as f:
         for e in edge_cases:
             f.write(json.dumps(e) + "\n")
 
