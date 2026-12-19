@@ -37,11 +37,12 @@ Sentiment display map:
 
 ## Transaction flow
 
-Fixed four-line block, always in this order:
+Show the offering line only when `offering_buys` has entries.
 
 ```
 Transaction flow
   Conviction buys (P):        2 txns    $85.0k
+  Offering purchases (P):     1 txns    $50.0k  (excluded from conviction)
   Discretionary sales (S):    6 txns    $4.29M
   Scheduled sales (10b5-1):  35 txns   $92.10M  (filtered out)
   Routine comp (A/M/F):      45 txns  (grants + exercises)

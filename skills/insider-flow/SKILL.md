@@ -56,7 +56,8 @@ Top-level `summary` (sentiment label + reasoning, conviction buy /
 discretionary sale / scheduled sale / routine comp counts and dollars,
 net conviction flow), `clusters[]` (detected 14-day cluster buy
 windows sorted by dollar volume), `notable_buys[]` (top 5 open-market
-buys by dollar), `notable_sales[]` (top 5 discretionary sales),
+buys by dollar), `offering_buys[]` (purchases through identified
+offerings), `notable_sales[]` (top 5 discretionary sales),
 `by_role` (aggregate flow keyed on officer / director / 10% owner).
 
 **Layer 2: rendered note**. Sentiment label at the top, transaction-
@@ -73,14 +74,16 @@ transactions, by-role aggregation, one-line Take. See
 2. **Classify each row** by SEC transaction code + Rule 10b5-1
    status. See [`references/transaction-codes.md`](./references/transaction-codes.md)
    for the full mapping:
-   - `conviction_buy`: code P (open-market purchase, non-derivative)
+   - `offering_buy`: a non-derivative P purchase explicitly linked to
+     a private placement or registered direct offering by a footnote
+   - `conviction_buy`: other non-derivative P purchases
    - `discretionary_sale`: code S with `aff_10b5_one=false`
    - `scheduled_sale`: code S with `aff_10b5_one=true`
    - `routine_comp`: codes A (grant), M (derivative exercise), F
      (tax withholding)
    - `non_informative`: everything else (gifts, expiries, swaps)
 3. **Detect cluster buys.** Rolling 14-day windows where >= 2 distinct
-   insiders made open-market purchases (code P) summing to >= $100k.
+   insiders made conviction purchases summing to >= $100k.
    One entry per detected cluster.
 4. **Aggregate by role.** Officer / director / 10% owner net flow.
    Officers dominate signal typically; 10% owners can be activists

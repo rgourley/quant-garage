@@ -3,19 +3,27 @@
 Form 4 (Statement of Changes in Beneficial Ownership) is filed within
 two business days of a transaction by any Section 16 insider: officers,
 directors, and 10%+ shareholders. Each transaction carries a
-one-letter `transaction_code` from SEC Rule 16a-3. The code plus the
-`aff_10b5_one` flag classifies the signal.
+one-letter `transaction_code` from SEC Rule 16a-3. The skill also checks
+`aff_10b5_one` for sales and `footnotes[].description` for purchases.
 
 ## Signal categories used by this skill
 
-### Conviction buy (`conviction_buy`)
+### Purchases (`conviction_buy` and `offering_buy`)
 
-- **P**: Open-market purchase of a non-derivative security.
+Code P covers open-market and private purchases. Several executives
+can participate in the same financing. For example, [CytoSorbents
+disclosed a registered direct offering](https://www.sec.gov/Archives/edgar/data/1175151/000110465926130442/tm2630144d1_ex99-1.htm)
+that included officers and directors in November 2026.
 
-This is the clean bullish signal. Insiders rarely open-market buy
-unless they see something the market doesn't. Grants and derivative
-exercises are compensation; a P purchase means the insider chose to
-spend their own money at the current market price.
+The skill separates a non-derivative P purchase when a footnote
+explicitly describes buying in a private placement or registered
+direct offering. The transaction remains in `offering_buys` and
+contributes nothing to conviction dollars, role totals or clusters.
+
+The text check recognizes a limited set of phrases. Missing notes,
+unrecognized wording and multiple P purchases under one accession
+retain the previous conviction classification. Check the original
+filing before interpreting that label as evidence of a market purchase.
 
 ### Discretionary sale (`discretionary_sale`)
 
