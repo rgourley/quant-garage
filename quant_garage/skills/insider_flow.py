@@ -16,9 +16,11 @@ included on every stocks plan).
 
 Signal taxonomy (SEC transaction codes 16A + Massive's aff_10b5_one flag):
 
-  Conviction buy: code P (open-market purchase, non-derivative).
-    The clean bullish signal. Insiders rarely open-market buy
-    unless they see something the market doesn't.
+  Conviction buy: a non-derivative P purchase, excluding purchases
+    explicitly linked to an offering in the filing footnotes.
+
+  Offering buy: a P purchase in a registered direct offering or
+    private placement. Report separately from conviction flow.
 
   Discretionary sale: code S with aff_10b5_one = false.
     A real, on-the-fly decision to sell. Noisier than a P buy
@@ -39,7 +41,8 @@ Signal taxonomy (SEC transaction codes 16A + Massive's aff_10b5_one flag):
 """
 from __future__ import annotations
 
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any, Iterable
 
@@ -60,7 +63,7 @@ _SENTIMENT_STRONG_BEAR_USD = -1_000_000.0
 
 
 TRANSACTION_LABELS = {
-    "P": "Open-market purchase",
+    "P": "Open-market or private purchase",
     "S": "Open-market sale",
     "A": "Grant/award",
     "M": "Derivative exercise",
@@ -140,9 +143,30 @@ def _role_label(row: dict) -> str:
     return "Unknown"
 
 
-def _classify(row: dict) -> str:
+# Match a description of this purchase. A holdings footnote may mention
+# a prior offering or describe shares that the owner already held.
+_OFFERING_PURCHASE = re.compile(
+    r"^(?:(?:these|the) (?:shares|securities) [^;]{0,180}?were |the reporting person )?"
+    r"(?:purchased|acquired)(?: by the reporting person)?(?: directly from the issuer)? "
+    r"in (?:a |the )?(?:private placement|registered direct offering)\b",
+    re.IGNORECASE,
+)
+
+
+def _offering_purchase(row: dict) -> bool:
+    notes = row.get("footnotes")
+    if not isinstance(notes, list):
+        return False
+    for note in notes:
+        text = note.get("description") if isinstance(note, dict) else None
+        if isinstance(text, str) and _OFFERING_PURCHASE.match(" ".join(text.split())):
+            return True
+    return False
+
+
+def _classify(row: dict, *, check_offering: bool = True) -> str:
     """
-    Returns one of: 'conviction_buy', 'discretionary_sale',
+    Returns one of: 'conviction_buy', 'offering_buy', 'discretionary_sale',
     'scheduled_sale', 'routine_comp', 'non_informative'.
     """
     if row.get("record_type") != "transaction":
@@ -151,6 +175,8 @@ def _classify(row: dict) -> str:
     security_type = (row.get("security_type") or "").strip().lower()
 
     if code == "P" and security_type == "non_derivative":
+        if check_offering and _offering_purchase(row):
+            return "offering_buy"
         return "conviction_buy"
     if code == "S" and security_type == "non_derivative":
         return "scheduled_sale" if row.get("aff_10b5_one") else "discretionary_sale"
@@ -162,13 +188,22 @@ def _classify(row: dict) -> str:
 def _summarize_transactions(rows: Iterable[dict]) -> dict[str, Any]:
     by_category: dict[str, list[dict]] = {
         "conviction_buy": [],
+        "offering_buy": [],
         "discretionary_sale": [],
         "scheduled_sale": [],
         "routine_comp": [],
         "non_informative": [],
     }
+    # A filing-level note may apply to only one transaction row. If
+    # several purchases share a filing, the note alone cannot identify
+    # which purchase it describes. Preserve the existing treatment there.
+    rows = list(rows)
+    purchases = Counter(
+        r["accession_number"] for r in rows
+        if r.get("accession_number") and _classify(r, check_offering=False) == "conviction_buy"
+    )
     for r in rows:
-        cat = _classify(r)
+        cat = _classify(r, check_offering=purchases[r.get("accession_number")] <= 1)
         by_category[cat].append(r)
     return by_category
 
@@ -316,6 +351,7 @@ def run(
             "summary": None,
             "clusters": [],
             "notable_buys": [],
+            "offering_buys": [],
             "notable_sales": [],
             "by_role": {},
             "tier_caveats": tier_caveats,
@@ -345,6 +381,7 @@ def run(
             "dollar_value": r.get("transaction_value"),
             "aff_10b5_one": r.get("aff_10b5_one"),
             "filing_url": r.get("filing_url"),
+            **({"accession_number": r["accession_number"]} if r.get("accession_number") else {}),
         }
 
     notable_buys = sorted(
@@ -362,11 +399,11 @@ def run(
         "conviction_buy_usd": 0.0, "discretionary_sale_usd": 0.0,
         "scheduled_sale_usd": 0.0, "n_transactions": 0,
     })
-    for r in by_cat["conviction_buy"] + by_cat["discretionary_sale"] + by_cat["scheduled_sale"]:
-        role = _role_label(r)
-        by_role[role]["n_transactions"] += 1
-        cat = _classify(r)
-        by_role[role][f"{cat}_usd"] += (r.get("transaction_value") or 0.0)
+    for cat in ("conviction_buy", "discretionary_sale", "scheduled_sale"):
+        for r in by_cat[cat]:
+            role = _role_label(r)
+            by_role[role]["n_transactions"] += 1
+            by_role[role][f"{cat}_usd"] += (r.get("transaction_value") or 0.0)
     by_role_out = {role: {k: round(v, 2) if isinstance(v, float) else v
                           for k, v in vals.items()}
                    for role, vals in by_role.items()}
@@ -417,6 +454,10 @@ def run(
         "summary": summary,
         "clusters": clusters,
         "notable_buys": [_fmt_txn(r) for r in notable_buys],
+        "offering_buys": [
+            {k: v for k, v in _fmt_txn(r).items() if v is not None}
+            for r in by_cat["offering_buy"]
+        ],
         "notable_sales": [_fmt_txn(r) for r in notable_sales],
         "by_role": by_role_out,
         "tier_caveats": tier_caveats,
@@ -480,6 +521,13 @@ def render(payload: dict) -> str:
         f"  Conviction buys (P):        {summary['n_conviction_buys']:>3} txns  "
         f"{_fmt_usd(summary['conviction_buy_dollars']):>10}"
     )
+    offerings = payload.get("offering_buys") or []
+    if offerings:
+        dollars = sum(r.get("dollar_value") or 0 for r in offerings)
+        lines.append(
+            f"  Offering purchases (P):     {len(offerings):>3} txns  "
+            f"{_fmt_usd(dollars):>10}  (excluded from conviction)"
+        )
     lines.append(
         f"  Discretionary sales (S):    {summary['n_discretionary_sales']:>3} txns  "
         f"{_fmt_usd(summary['discretionary_sale_dollars']):>10}"
@@ -556,6 +604,8 @@ def render(payload: dict) -> str:
             f"discretionary sales of {_fmt_usd(summary['discretionary_sale_dollars'])} "
             f"vs {_fmt_usd(summary['conviction_buy_dollars'])} in open-market buys."
         )
+    elif offerings:
+        take_parts.append("No conviction signal. Offering purchases are shown separately.")
     else:
         take_parts.append(
             f"No conviction signal from insiders. "

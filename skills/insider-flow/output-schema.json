@@ -66,6 +66,11 @@
       "description": "Top 5 open-market buys (code P) by dollar_value, descending.",
       "items": { "$ref": "#/definitions/transactionRow" }
     },
+    "offering_buys": {
+      "type": "array",
+      "description": "Code P purchases identified from footnotes as private placements or registered direct offerings. Excluded from conviction flow and clusters.",
+      "items": { "$ref": "#/definitions/transactionRow" }
+    },
     "notable_sales": {
       "type": "array",
       "description": "Top 5 discretionary sales (code S, aff_10b5_one=false) by dollar_value, descending.",
@@ -113,6 +118,7 @@
         "price_per_share": { "type": "number" },
         "dollar_value": { "type": "number" },
         "aff_10b5_one": { "type": "boolean" },
+        "accession_number": { "type": "string", "description": "SEC accession of the source Form 4, when available." },
         "filing_url": { "type": "string" }
       }
     }
